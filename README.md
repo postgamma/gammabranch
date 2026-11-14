@@ -18,7 +18,7 @@ comparison, A/B change rehearsal.
 > The repository is named `gammabranch`; the extension it ships is named
 > `overlay_branch`.
 
-## 5-minute quick start
+## One minute quick start
 
 ```sql
 -- 0) Prerequisite: the extension is created and postgresql.conf sets shared_preload_libraries='overlay_branch'

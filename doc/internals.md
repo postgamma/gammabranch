@@ -1,9 +1,9 @@
 # Overlay Branch Internal Implementation
 
-> Implementation of the `overlay_branch` extension: architecture, BranchScan,
-> concurrency control, keyless ctid identity and performance.
-> The only user-facing companion document is [user_guide.md](user_guide.md)
-> (runnable SQL examples); everything internal lives here.
+> Internals of the `overlay_branch` extension: module layout, architecture,
+> BranchScan, concurrency control, keyless ctid identity, performance and key
+> invariants. The only user-facing companion is [user_guide.md](user_guide.md)
+> (runnable SQL examples).
 
 ---
 
@@ -24,7 +24,7 @@
   - [2.2 The 2-pass overlay algorithm and the streaming iterator](#22-the-2-pass-overlay-algorithm-and-the-streaming-iterator)
   - [2.3 P0 PK-equality fast path (`WHERE pk = const`)](#23-p0-pk-equality-fast-path-where-pk--const)
   - [2.4 Predicate pushdown for `IN` / range / `OR`](#24-predicate-pushdown-for-in--range--or)
-  - [2.5 DML-target BranchScan (ACC-1)](#25-dml-target-branchscan-acc-1)
+  - [2.5 DML-target BranchScan (ACC-1) and read sources](#25-dml-target-branchscan-acc-1-and-read-sources)
   - [2.6 Executor unpacking protocol](#26-executor-unpacking-protocol)
   - [2.7 ReScan semantics](#27-rescan-semantics)
   - [2.8 MemoryContext lifetime hard constraint](#28-memorycontext-lifetime-hard-constraint)
@@ -166,253 +166,111 @@ working and the snapshot is taken at entry time.
 
 ### 1.5 The PK as row identity
 
-The PK is the durable row identity within a branch: the delta key is the JSON of
-the PK values, unique with `(branch_id, relid)`. **Composite (multi-column) PKs
-are fully supported**: the delta key is the JSON array of every key column, and
-the typed comparator (`overlay_typed_pk_cmp`) declares two keys equal only when
-**every** column compares equal — an early return on the first equal column would
-alias distinct rows that share a leading key value (corrupting overlay reads) and
-make a real PK mutation look like a no-op (defeating the R03 guard).
-UPDATE/DELETE derive it from the
-MAIN row fetched by ctid; BranchScan Pass 1 serializes each MAIN row's PK and
-`bsearch`-es the delta; INSERT probes delta and MAIN independently for the UPSERT
-promotion; `old_version` derives from the row's `ctid + xmin`. No-PK tables are
-rejected by default; under `overlay_branch.keyless_tables=on` they fall back to a
-best-effort ctid anchor after a one-shot WARNING (§4).
+The PK is the durable row identity within a branch: the delta key is the JSON
+array of its key-column values, unique with `(branch_id, relid)`. The typed
+comparator (`overlay_typed_pk_cmp`) declares two keys equal only when **every**
+column matches — an early return on the first equal column would alias distinct
+rows and mask a real PK mutation. UPDATE/DELETE derive the key from the MAIN row
+fetched by ctid; BranchScan Pass 1 serializes each MAIN PK and `bsearch`es the
+delta; INSERT probes delta and MAIN independently for UPSERT promotion;
+`old_version` derives from `ctid + xmin`. No-PK tables are rejected by default;
+`overlay_branch.keyless_tables=on` falls back to a best-effort ctid anchor after
+a one-shot WARNING (§4).
 
-**The identity text is canonical.** The `key` is the PK values rendered through
-their type output function and `escape_json`, so two `=`-equal PK values must
-render to the *same* text or the delta PK `(branch_id, relid, key)` would hold
-two rows for one logical row and every text-key probe (R21's delta pre-check, the
-UPSERT Phase I probe, the O(1) delta lookup) would miss the shadowing row — a
-branch INSERT of an `=`-equal PK would then silently succeed instead of raising
-the native `23505`, and an UPSERT `DO NOTHING` would duplicate the row. Some
-types need an explicit normalization: a typmod-less NUMERIC prints `1.0` / `1.00`
-for the same value, so it is scale-trimmed (trailing zeros dropped) before
-rendering; BPCHAR is r-trimmed (blank-padded comparison semantics). Both
-producers — the slot serializer on the write path and the literal serializer
-behind the const probes — must apply the identical normalization and stay
-byte-identical; the delta PK then deduplicates the two spellings for free.
-A column declared with a DOMAIN has its own `pg_type` OID, so the type tests must
-look through it first: `getBaseType()` peels a (possibly nested) domain to the
-base type, and only then do the NUMERIC / FLOAT / BPCHAR and GUC-sensitivity
-checks fire — otherwise a `numeric` domain re-splits `1.0` / `1.00` and a
-`timestamptz` domain renders two identities per instant. `get_element_type()`
-runs after the peel so an array *of* a domain and a domain *over* an array both
-resolve to the element type.
+**The identity text is canonical.** The key renders each PK value through its
+type output function and `escape_json`, so two `=`-equal PK values must render to
+the same text — otherwise the delta PK holds two rows for one logical row, every
+text-key probe (R21 delta pre-check, the UPSERT Phase I probe, the O(1) delta
+lookup) misses the shadowing row, and an `=`-equal branch INSERT silently
+succeeds instead of raising `23505` (or duplicates under `DO NOTHING`). The
+write-path slot serializer and the const-literal serializer apply the identical
+normalization byte-for-byte.
 
-**A non-deterministic collation is refused on a PK column.** The scheme above
-rests on the *default* deterministic comparison: an `=`-equal pair of values
-renders to one text. A non-deterministic collation — only an ICU provider can
-create one — instead collapses distinct byte strings into one equality class
-(`'foo' = 'FOO'` under a case-insensitive collation), while each spelling still
-renders to its own text. No stable text key can represent such a class, so a PK
-column carrying one would split one logical row across two delta keys, let an
-`=`-equal branch INSERT bypass the native `23505`, and make `apply_branch` fail
-on a duplicate PK. `create_branch` therefore refuses it up front (G01 category
-8, §1.8), before any delta is written. The same collation on a **non-PK** column
-is not an identity column and stays legal.
+Types whose output is not a pure function of an `=`-equality class are folded
+before rendering; the fold is always **element-wise** for array / range /
+multirange / jsonb containers, and a DOMAIN is peeled with `getBaseType()` (then
+`get_element_type()`) first, so an array of a domain and a domain over an array
+both resolve to the element type.
 
-**`citext` is refused on a PK column for the same reason.** `citext` implements
-case-insensitive equality through its *type operators*, not through a
-non-deterministic collation, so the collation probe above cannot see it — but
-the identity model still breaks: `'foo' = 'FOO'` while `citext_out` prints the
-two spellings differently, so the text delta key splits one logical row and
-`apply_branch` fails on a duplicate PK. `create_branch` refuses it up front (G01
-category 9, §1.8). The guard computes the full set of `citext`-descended type
-OIDs with a recursive fixpoint that walks **both** edges out of `citext`: the
-domain edge (`pg_type.typbasetype`) and the array edge (`pg_type.typelem` with
-`typlen = -1`). A PK on a domain *or nested chain of domains*, on `citext[]`,
-on a domain over `citext[]`, or on an array of a domain over `citext` is
-therefore all refused. The array case matters because `array_eq` compares
-elements with citext's case-insensitive `=`, while `array_out` prints `{foo}`
-and `{FOO}` differently — the same identity split. As above, a **non-PK**
-`citext` column (scalar or array) is not an identity column and stays legal.
+| Type / trait | Fold | Why (equal values that print differently) |
+|---|---|---|
+| NUMERIC | scale-trim trailing zeros | `1.0` / `1.00` |
+| BPCHAR | r-trim | blank-padded comparison |
+| FLOAT4 / FLOAT8 | `-0.0` → `+0.0` | `-0` / `0` |
+| INTERVAL | re-express as one span | `1 mon` = `30 days`, `1 day` = `24:00:00` |
+| range / multirange | fold each finite bound (and each element range) through the subtype's fold | `'[1.0,2.0)'` / `'[1,2)'` |
+| jsonb | re-parse and trim every numeric at any depth | `'{"a":1.0}'` = `'{"a":1.00}'` |
+| array / container | rebuild element-wise, preserving shape and lower bounds | `array_eq` is element-wise, `array_out` prints elements |
 
-**Only the PK's KEY columns form the identity — an INCLUDE column does not.** A
-`PRIMARY KEY (a) INCLUDE (b)` index reports `indnatts = 2` but `indnkeyatts = 1`:
-`b` is carried purely as a payload and native uniqueness (hence the identity)
-covers `a` alone. Every identity and uniqueness computation must therefore read
-the **key prefix** — `rd_index->indnkeyatts`, `i.indkey[0:indnkeyatts-1]`,
-`IndexInfo.ii_NumIndexKeyAttrs` — never the full attribute count. Reading
-`indnatts` widens the identity with a column the delta must not key on, so an
-in-branch UPDATE of `b` looks like a PK mutation (rejected 0A000) although native
-allows it; the same confusion in the eager UNIQUE probe and the UPSERT arbiter
-resolution (§1.6) folds the INCLUDE column into the conflict key, deferring a
-genuine key-only `23505` to `apply_branch` or silently degrading an
-`ON CONFLICT (u)` into a plain INSERT.
+**Containers fold structurally.** Each container descends into its subtype and
+re-serializes preserving structure — same shape and lower bounds (array), bound
+inclusivity/infinities (range), sorted non-overlapping elements (multirange);
+discrete ranges (`int4range`, …) are already canonical on input. Flattening an
+array (`unnest`) would collapse two genuinely distinct keys (a different
+shape/bound is a *different* `array_eq` value) and invent a false `23505`.
 
-**Array keys fold their elements.** An array PK renders through `array_out`,
-which prints each element with the *element* type's output function and joins
-them; `array_eq` likewise compares element-wise. So the normalizations above are
-an **element-wise** property of an array column, not a whole-array one:
-`ARRAY[1.0]` / `ARRAY[1.00]` on a `numeric[]` key and `ARRAY[-0.0]` /
-`ARRAY[0.0]` on a `float8[]` key are `=`-equal yet print `{1.00}` / `{1.0}` and
-`{-0}` / `{0}`. Left unfolded they split one logical row across two identity
-keys (a duplicate branch INSERT silently succeeds) exactly as the scalar case
-does. The serializer therefore rebuilds such an array with every element
-canonicalized (`numeric_trim_scale`, or the float `-0.0 → +0.0` fold) before
-rendering. The rebuild is structure-preserving — same dimensionality and lower
-bounds — because `array_eq` treats a different shape or bound as a *different*
-value: flattening the array (e.g. through `unnest`) to normalize it would
-instead collapse two genuinely distinct keys and invent a false `23505`. A
-`bpchar[]` key folds too: `array_eq` compares elements with `bpchareq`, which
-ignores trailing blanks, while `array_out` renders each element through
-`bpcharout`, which preserves them — so `ARRAY['a']` and `ARRAY['a ']` on an
-unbounded `bpchar[]` are `=`-equal yet print `{a}` and `{"a "}`. Each element is
-r-trimmed exactly as the scalar path r-trims a bare `bpchar` through its
-`->text` cast. (A `char(N)[]` column pads every element to `N`, so the fold is a
-no-op there, but it still runs so the key stays identical to the scalar path's.)
+**Refused on a PK column (G01, §1.8).** A non-deterministic (ICU) collation
+(category 8) and `citext` (category 9) each collapse distinct byte strings into
+one equality class while still printing them differently (`'foo' = 'FOO'`), so no
+stable text key exists: the delta key would split one logical row, let an
+`=`-equal INSERT bypass `23505`, and fail `apply_branch` on a duplicate. `citext`
+is caught by a recursive fixpoint walking both the domain (`typbasetype`) and
+array (`typelem`, `typlen = -1`) edges, so a domain chain, `citext[]`, or an array
+of a domain over `citext` is refused too. Both refusals test only the PK's **key**
+columns; the same type on a non-PK column is not an identity column and stays
+legal.
 
-**Interval keys fold to one span.** `interval` equality is the microsecond span
-`month × 30 days + day × 24 hours + time`, so `'1 mon'` = `'30 days'` and
-`'1 day'` = `'24 hours'` — yet `interval_out` prints each spelling differently
-(`1 mon` / `30 days`, `1 day` / `24:00:00`). Pinning `IntervalStyle` cannot close
-this: the split is in the value, not the rendering. The serializer therefore
-re-expresses the value as a bare span (month = day = 0, time = the folded
-microseconds) before rendering, so every spelling of one equality class shares
-one identity key; the fold is element-wise for an `interval[]` key and applies
-through a domain over `interval` as well.
+**Only the PK's key columns are the identity — an INCLUDE column is not.** A
+`PRIMARY KEY (a) INCLUDE (b)` index reports `indnatts = 2` but `indnkeyatts = 1`.
+Every identity / uniqueness computation must read the key prefix (`indnkeyatts`,
+`i.indkey[0:indnkeyatts-1]`, `ii_NumIndexKeyAttrs`), never the full attribute
+count: reading `indnatts` widens the identity with a payload column, so an
+in-branch UPDATE of `b` looks like a PK mutation (0A000) although native allows
+it, and the eager UNIQUE probe folds the INCLUDE column into the conflict key.
 
-**Range keys fold through their bounds.** A range renders each bound with its
-subtype's output function, and `range_eq` compares bounds with the subtype's `=`
-operator, so the scalar splits reappear one level down: a `numrange` PK holds
-`'[1.0,2.0)'` and `'[1,2)'` as one `=`-equal value that prints two ways, and a
-range over `interval` inherits the span split. The serializer therefore
-deserializes the range, folds each **finite** bound exactly as the scalar path
-folds a bare value (NUMERIC scale, INTERVAL span, float signed zero) and
-re-serializes it, preserving the bounds' inclusivity and infinities. Discrete
-ranges (`int4range` / `int8range` / `daterange`) are already canonicalized on
-input and fold to themselves; the fold is element-wise for an array of ranges.
+**GUC-dependent output is pinned.** TimeZone / DateStyle (date-time family),
+IntervalStyle (`interval`), extra_float_digits (`float4` / `float8`),
+bytea_output (`bytea`) and lc_monetary (`money`) all read the session. Both
+serializers — the identity key and the delta payload `tuple_data` — render inside
+a `GUC_ACTION_SAVE` nest pinned to `UTC`, `ISO, MDY`, `postgres`, `1`, `hex`, `C`
+(unwound on any error), so the same instant cannot render to two identity texts.
+The payload pin covers the types whose text is not self-describing (`timestamp`,
+`timestamptz`, `date`, `interval`, `float4`, `float8`, `money`); `timestamptz`
+because `DateStyle` still reorders its fields; `timetz` (no date) and `bytea` (two
+spellings) round-trip and skip it. A range / multirange over a pinned subtype
+inherits the pin, as does an array of one; GUC-insensitive types (int, text,
+uuid, …) skip it.
 
-**Multirange keys fold their element ranges.** A multirange renders each element
-range through `range_out` and `multirange_eq` compares element ranges with
-`range_eq` (bound-wise, through the subtype's `=`), so the range split reappears
-one level down: a `nummultirange` PK holds `'{[1.0,2.0)}'` and `'{[1,2)}'` as one
-`=`-equal value that prints two ways. The serializer deserializes the multirange,
-rebuilds every element range through the range fold above and re-serializes it;
-the elements are already sorted and non-overlapping, and folding scale / span /
-signed zero preserves their numeric values, so the order and adjacency are
-unchanged. Discrete multiranges (`int4multirange`) and the non-numeric ones fold
-to themselves; the fold is element-wise for an array of multiranges, and the
-GUC-sensitivity / payload-round-trip / `lc_monetary` recursions below all descend
-through a multirange into its member subtype exactly as they do through a range.
+**json / jsonb payloads bypass the reader's input function.**
+`jsonb_populate_record()` splices a JSON value straight into the column instead
+of calling its input function, so `ob_serialize_tuple()` emits a `json` / `jsonb`
+column verbatim (no escaping) and the reader copies it back; a JSON-string value
+would otherwise corrupt every BranchScan read, delta probe and apply write-back.
+Arrays (`jsonb[]`) are unaffected (the reader calls `array_in()` on element
+strings). A jsonb JSON-`null` folds to SQL `NULL` on the way back (documented
+limitation).
 
-**jsonb keys fold their numerics.** `jsonb` equality compares containers
-recursively and compares numbers with `numeric_eq`, so `'{"a":1.0}'` =
-`'{"a":1.00}'` — yet a jsonb datum keeps the numeric dscale it was parsed with,
-and `jsonb_out` renders each spelling back verbatim (`1.0` vs `1.00`), the one
-non-canonical degree of freedom a jsonb value has. Keying the delta on the raw
-`jsonb_out` text would split one logical key across two delta rows and silently
-defeat the duplicate-key check, exactly as the scalar numeric case does. The
-serializer therefore re-parses the value and folds every numeric found at any
-depth — object values, array elements, and a scalar root alike — with
-`numeric_trim_scale` before rendering. Because `jsonb[]` renders through the
-element type's output function, the fold is element-wise for a jsonb array key
-as well.
+**`money` is pinned in both directions.** `cash_out` and `cash_in` both read
+`lc_monetary`, and `cash_in` accepts only the reading session's own symbol and
+separators, so the pin must also cover the read-side re-parse sites.
+Container/domain-aware predicates (`ob_type_needs_lc_monetary_pin` /
+`ob_relation_needs_lc_monetary_pin`) gate four extra sites beyond the two
+serializers: BranchScan read-back, the PK/UNIQUE delta conflict probe, the UPSERT
+Phase I arbiter, and both apply replays. Each wraps pin/unpin in
+`PG_TRY`/`PG_FINALLY` so an error mid-parse never leaves the session on
+`lc_monetary = C`; the gate is false for a money-free relation.
 
-**GUC-dependent output is pinned.** A few output functions are not pure
-functions of the value: `TimeZone` / `DateStyle` (the date-time family),
-`IntervalStyle` (`interval`), `extra_float_digits` (`float4` / `float8`),
-`bytea_output` (`bytea`) and `lc_monetary` (`money`) all read the session. Both
-serializers — the identity key and the delta payload `tuple_data` — render
-through those functions, so each pins the GUCs to one canonical setting (`UTC`,
-`ISO, MDY`, `postgres`, `1`, `hex`, `C`) for the duration of the call, inside a
-`GUC_ACTION_SAVE` nest level that PostgreSQL unwinds on any error. Without the
-pin the SAME instant renders to two identity texts under different `TimeZone`s
-(`…00:00:00+00` vs `…08:00:00+08`), splitting one logical row across two delta
-keys; and the payload, re-parsed by the reader's *input* functions, silently
-changes value (a `timestamp` written under `DateStyle='SQL, DMY'` reads back as
-another date, a `float8` written under `extra_float_digits=0` loses precision).
-The payload pin covers the types whose text is not self-describing —
-`timestamp`, `timestamptz`, `date`, `interval`, `float4`, `float8`, `money`.
-`timestamptz` belongs here even though it emits a zone offset: the offset fixes
-the instant's zone, but `DateStyle` still reorders the date fields, so
-`2024-06-01 …` written under `SQL, DMY` as `01/06/2024 …` reads back as 6
-January under `ISO, MDY`. `timetz` (no date field) and `bytea` (two
-mutually-accepted spellings) do round-trip, so they skip the pin. A range or
-multirange over one of these subtypes inherits its dependency: the recursion
-descends through the range / multirange into the member subtype, so a `tsrange` /
-`tsmultirange` key is pinned exactly like a bare `timestamp`. GUC-insensitive
-types (int, text, uuid, …) skip it too; the pin is paid only by a table that
-actually carries one of the listed columns.
-
-**json/jsonb payloads bypass the reader's input function.** The payload
-round-trip otherwise relies on the reader re-parsing each column's rendered text
-through its input function. `jsonb_to_record()` / `jsonb_populate_record()` break
-that assumption for a `json` / `jsonb` target column (or a domain over one):
-`populate_scalar()` in `jsonfuncs.c` splices the JSON value straight into the
-column instead of calling its input function, so a value baked into a JSON
-*string* would come back as a jsonb **string** scalar (`"{\"a\": 1}"`) rather
-than the object — silently corrupting every BranchScan read, delta probe, and
-apply write-back. Because a `json` / `jsonb` output is already valid JSON,
-`ob_serialize_tuple()` emits those columns verbatim (no string escaping), so the
-reader's direct copy reproduces the value. Arrays (`jsonb[]`) are **not**
-affected — the reader calls `array_in()` on the element strings — so they keep
-the quoted encoding. A jsonb JSON-`null` value still folds to SQL `NULL` on the
-way back, matching `row_to_json()`'s own round trip (documented limitation).
-
-**`money` is the one type the reader must pin too.** Every other pinned type is
-a *write-side* concern: the value is rendered canonically on the way in, and the
-input function that re-parses it (driven by `ob_canonical_guc_pin` on the read
-path) accepts the canonical text regardless of the reader's session GUCs.
-`money` is different: `cash_out` reads `lc_monetary`, but so does `cash_in` — and
-`cash_in` accepts **only** the reading session's own currency symbol and
-separators. A payload written under `en_GB.utf8` renders `£1,234.56`; a reader
-whose `lc_monetary` is `C` cannot re-parse it (`invalid input syntax for type
-money`), so the pin must also cover the *re-parse* sites, not just the write. A
-bare numeric string (`'1234.56'`) parses under every locale, but `cash_out`
-always adds the symbol, so the stored payload is always locale-stamped. The
-identity key has the matching hazard: under a foreign locale the key stores
-`["£1,234.56"]` while the canonical reader probes `["$1,234.56"]`, so the text
-key mismatch silently defeats the duplicate-key check (the fix's key is always
-the canonical C form). Because `money` needs pinning in *both* directions it gets
-its own predicates — `ob_type_needs_lc_monetary_pin(typid)` (peels a domain,
-recurses into array elements and range subtypes, then matches `MONEYOID`) and
-`ob_relation_needs_lc_monetary_pin(rel)` — gating four extra pin sites beyond
-the two serializers:
-
-- `reconstruct_slot_from_delta` (BranchScan read-back of a stored payload);
-- the PK/UNIQUE delta conflict probe `ob_unique_target_conflict`;
-- the UPSERT Phase I arbiter probe (pure-delta and MAIN branches alike);
-- the apply replay, both `ob_apply_relation_per_row` and
-  `ob_apply_relation_batch`.
-
-Every one of those wrap the pin/unpin in `PG_TRY` / `PG_FINALLY` so an error
-raised mid-parse can never leave the session stuck on `lc_monetary = C` (the
-`GUC_ACTION_SAVE` nest level unwinds on the error, but only if the unpin runs).
-The gate is false for a relation with no money column, so a non-money table pays
-nothing; and the pin is scoped to the single parse, so a surrounding user
-statement keeps the session's own locale.
-
-Finally, `float4` / `float8` collapse `-0.0` to `+0.0` before rendering: the two
-are `=`-equal (`float8eq`) yet print `-0` and `0`, and must share one identity
-key. Both sensitivity predicates (`ob_identity_type_is_guc_sensitive` — the
-`timestamptz` / `timestamp` / `date` / `timetz` / `interval` / `float4` /
-`float8` / `bytea` / `money` types — and `ob_payload_type_roundtrip_unsafe`,
-the same set minus `timetz` / `bytea`) peel a domain with `getBaseType()` before
-the type switch, so a domain over a sensitive type — or an array of one, or a
-**range** over one — is pinned exactly like its base type (a `tstzrange` /
-`daterange` bound is a `timestamptz` / `date`).
-
-**The conflict probes render under the same pin.** The serializers above pin the
-*stored* text, but the write-side duplicate-key probes — the PK/UNIQUE delta
-probe `ob_unique_target_conflict`, the UPSERT Phase I/II arbiters, and the R21
-MAIN pre-check — instead render a *live candidate* column and bind it back as
-`col = $n::text::<type>`. That cast re-parses the rendered text through the
-type's input function, so the render must round-trip. Every other
-GUC-dependent type does so under the session's *own* GUC: the output and the
-re-parse use the same setting, so a self-consistent pair (`timestamptz` keeps
-its zone offset, `date` reorders the same way, `interval` / `bytea` likewise).
-`float4` / `float8` are the exception — output under a *lowered*
-`extra_float_digits` is lossy, not merely differently formatted: `0.1 + 0.2`
-prints `0.3` and `'0.3'::float8` is a *different* float than the candidate, so
-the probe matched nothing and silently accepted a duplicate key that MAIN
-rejects with `23505`. The probes therefore funnel every candidate render through
-`ob_canonical_output()`, which pins `extra_float_digits` (gated by
-`ob_type_needs_extra_float_digits_pin`, a domain / array / range / multirange
-recursion matching only `FLOAT4OID` / `FLOAT8OID`) around the one output call
-and is a no-op for every other type.
+**The conflict probes render under the same pin.** The write-side duplicate-key
+probes (PK/UNIQUE delta probe `ob_unique_target_conflict`, UPSERT arbiters, R21
+MAIN pre-check) render a *live candidate* column and bind it back as
+`col = $n::text::<type>`, so the render must round-trip. Every GUC-sensitive type
+is self-consistent under the session's own GUC except `float4` / `float8`, whose
+output under a *lowered* `extra_float_digits` is lossy (`0.1 + 0.2` prints `0.3`),
+so the probe matched nothing and silently accepted a duplicate MAIN rejects with
+`23505`. The probes funnel the render through `ob_canonical_output()` (pins
+`extra_float_digits`; gated by `ob_type_needs_extra_float_digits_pin`, a
+domain/container recursion matching only `FLOAT4OID` / `FLOAT8OID`; a no-op for
+every other type).
 
 ### 1.6 Incremental write path
 
@@ -420,28 +278,23 @@ Entry is the `ExecutorRun` intercept. Core invariant: the MAIN heap is never
 written; every change is appended/overwritten into the delta by
 `overlay_delta_insert`, idempotent on `(branch_id, relid, key)`.
 
-**Rebirth collapse.** Because the delta key is `(branch_id, relid, key)`, a
-DELETE followed by a re-INSERT of the same PK in the same branch overwrites the
-tombstone. Collapsing that to a plain INSERT (`op='I'`, `old_version NULL`) would
-lose the fact that the row exists in MAIN, and the apply Pass 3 would raise a
-spurious "MAIN row already present" conflict even though the branch deleted the
-row. The R21 pre-check therefore permits the rebirth while a tombstone is
-present, and `overlay_delta_insert` rewrites a `D → I` overwrite that carried a
-MAIN baseline (`d.op='D'` with `d.old_version IS NOT NULL`, incoming `op='I'` with
-`old_version NULL`) to `op='U'`, preserving the deleted row's version token. The
-net branch effect is "replace the MAIN row", which is exactly what the apply
-UPDATE pass validates and replays. A pure-delta tombstone (no MAIN baseline)
-still collapses to a plain INSERT.
+**Rebirth collapse.** The delta key is `(branch_id, relid, key)`, so a DELETE
+followed by a re-INSERT of the same PK overwrites the tombstone. Storing a plain
+INSERT (`op='I'`, `old_version NULL`) would lose the MAIN baseline and make apply
+Pass 3 raise a spurious "MAIN row already present". So the R21 pre-check permits
+the rebirth while a tombstone is present, and `overlay_delta_insert` rewrites a
+`D → I` overwrite carrying a MAIN baseline (`d.op='D'` with `d.old_version IS NOT
+NULL`, incoming `op='I'` with `old_version NULL`) to `op='U'`, keeping the deleted
+row's token — the net effect "replace the MAIN row" is exactly what the apply
+UPDATE pass replays. A pure-delta tombstone (no MAIN baseline) still collapses to
+a plain INSERT.
 
-**Locating the `ModifyTableState`.** For every supported top-level DML the
-planner places `ModifyTable` at the plan root, so the intercept takes
-`mt = queryDesc->planstate` directly. A defensive DFS over the planstate tree
-(stopping at scan nodes so it cannot descend into `BitmapIndexScan` internals)
-finds the first `ModifyTableState` descendant in the hypothetical case of a
-wrapping node; the found node is held in a **local** only — `queryDesc->planstate`
-is a caller-owned field that names the whole tree for `ExecEndPlan`, so
-overwriting it with an interior node would skip `ExecEndNode` on the wrappers
-above and leak their resources.
+**Locating the `ModifyTableState`.** The planner places `ModifyTable` at the plan
+root for every supported top-level DML, so the intercept takes
+`mt = queryDesc->planstate` directly; a defensive DFS (stopping at scan nodes)
+covers a hypothetical wrapping node. The found node is held in a **local** only:
+`queryDesc->planstate` names the whole tree for `ExecEndPlan`, so overwriting it
+would leak the wrappers above.
 
 **UPDATE / DELETE**, per junk subplan row: read the ctid from the junk slot;
 re-fetch a clean row by ctid (under the overlay-helper recursion guard so the
@@ -464,257 +317,167 @@ exists, never the stale MAIN row.
 | false | true | DO_UPD + WHERE ok | 3 | UPDATE pure-delta row |
 | true | true | DO_UPD + WHERE ok | 3 | delta shadows MAIN |
 
-The Phase II MAIN probe engages for **any** keyed table, single- or
-multi-column PK alike (and for a keyless table with a resolved UNIQUE arbiter).
-For a single-column PK it binds `(col) = $1::text::<type>`; for a **composite
-PK** it folds one `col = $n::text::<type>` conjunct per key column (the same text
-round-trip used by R21 / the serialized identity, so BPCHAR / NUMERIC /
-TIMESTAMPTZ compare as typed values, not as text). A NULL key column leaves the
-probe unmatched (a NULL never conflicts) and the statement degrades to a plain
-INSERT. Gating the probe on the single-column fast path alone would silently skip
-it for a composite PK and misclassify every `ON CONFLICT` as a fresh INSERT.
+The Phase II MAIN probe engages for **any** keyed table, single- or composite-PK
+alike (and for a keyless table with a resolved UNIQUE arbiter): one
+`col = $n::text::<type>` conjunct per key column, the same text round-trip as R21
+so BPCHAR / NUMERIC / TIMESTAMPTZ compare as typed values. A NULL key column
+leaves the probe unmatched (NULL never conflicts) → plain INSERT. Gating on the
+single-column fast path alone would skip a composite PK and misclassify every
+`ON CONFLICT` as fresh.
 
 **Delta tombstone shadows MAIN.** Phase I records the delta's latest op for the
-key — including `op='D'` tombstones, not only the live `op='I'`/`'U'` states. A
-tombstone means the branch deleted the row, so an `INSERT ... ON CONFLICT` after
-a branch-local DELETE must rebirth it rather than re-read the still-present MAIN
-row as a conflict: the Phase II MAIN probe is suppressed and the dispatch falls
-through to `promo=1` (plain INSERT), where the rebirth collapse rewrites the
-overwrite into the `op='U'` replay (§1.6, "Rebirth collapse"). Without this,
-Phase I saw no delta hit, Phase II re-found the MAIN row, and the row silently
-vanished from the branch for `DO NOTHING` / `DO UPDATE ... WHERE <false>`.
+key, including `op='D'` tombstones. A tombstone means the branch deleted the row,
+so `INSERT ... ON CONFLICT` after a branch-local DELETE must rebirth it: the Phase
+II MAIN probe is suppressed and the dispatch falls through to `promo=1`, where the
+rebirth collapse rewrites the overwrite into `op='U'` ("Rebirth collapse"). Else
+Phase I saw no hit, Phase II re-found the MAIN row, and the row silently vanished
+from the branch for `DO NOTHING` / `DO UPDATE ... WHERE <false>`.
 
-**Delta-first shadow on the arbiter and targetless probes.** The tombstone
-suppression above works because the PK path's Phase I probe reads the delta by
-`key` (the row identity) and therefore sees an `op='D'` row directly. The
-**arbiter** path does not: Phase I matches the delta row's *stored image* on the
-arbiter columns, which a tombstone lacks (it stores no tuple) and an `op='U'`
-rewrites to the new value. So after the branch DELETE-d a row, or UPDATE-d it so
-its arbiter value moved away, Phase I finds nothing and the phase-two MAIN probe
-re-finds the stale MAIN row — resurrecting a row the branch removed, or
-`DO UPDATE`-ing a row whose arbiter value the branch already changed. The MAIN
-probe (and its per-index sibling `ob_unique_target_conflict`, used by the
-targetless `DO NOTHING` path) therefore excludes any MAIN row the branch already
-shadows: a `NOT EXISTS` over the delta matched on `d.old_version = <the MAIN
-row's "<blk>:<off>-x<xmin>" token>` — the same CAS token the apply path compares
-against. A row whose current token equals some delta `old_version` is logically
-dead / rewritten in the branch and must not be re-found as a conflict; the
-candidate INSERTs instead. A branch UPDATE that leaves the arbiter value
-unchanged still hits Phase I by its stored image and keeps `DO UPDATE` semantics.
+**Delta-first shadow on the arbiter / targetless probes.** The PK path's Phase I
+reads the delta by `key` and sees a tombstone directly; the **arbiter** path
+matches the stored *image*, which a tombstone lacks and an `op='U'` rewrites —
+so after a branch DELETE, or an UPDATE that moved the arbiter value, Phase I
+finds nothing and Phase II re-finds the stale MAIN row (resurrecting a removed
+row, or `DO UPDATE`-ing one the branch already changed). The MAIN probe (and its
+per-index sibling `ob_unique_target_conflict` on the targetless `DO NOTHING`
+path) therefore excludes any shadowed MAIN row via a `NOT EXISTS` over the delta
+matched on `d.old_version = <the row's "<blk>:<off>-x<xmin>" token>`. An UPDATE
+that leaves the arbiter value unchanged still hits Phase I by its stored image.
 
 **Same-statement duplicate arbiter keys.** The command counter does not advance
-between the rows of a single command, so the Phase I/II and R21 SPI probes can
-never see a delta row written by an earlier row of the *same* command. The
-INSERT loop therefore keeps a per-statement hash set of the arbitration keys it
-has already claimed, keyed by typed column values (so `=`-equal rows with
-different text forms — numeric `1.0` vs `1.00`, timestamptz offsets — still
-collide, and composite keys are covered). The claim columns are the PRIMARY KEY
-columns when the arbiter is the PK, or the resolved non-PK UNIQUE arbiter
-columns otherwise; the set is built for any table with a PK **and** for a
-keyless table whose UPSERT arbiter resolves to a single non-partial
-plain-column UNIQUE index — such a table has no PK identity, but its arbiter is
-a real uniqueness constraint a same-statement duplicate can violate. A row
-claims its key exactly when it is written: `promo=1/2/3` add the claim, a
-`DO NOTHING` skip or a `DO UPDATE ... WHERE <false>` skip does not. A
-`DO UPDATE` that **moves** a non-PK UNIQUE arbiter column also claims the
-**post-image** arbiter key, because the rewritten row now holds that value and a
-later row of the same command proposing it targets the very row the statement
-already affected. When a later candidate's key is already claimed, the loop
-reproduces native behavior: plain INSERT raises `23505` `unique_violation`,
-`DO UPDATE` raises `21000` `cardinality_violation`, and `DO NOTHING` skips the
-row (first row wins). This mirrors stock PostgreSQL, where a duplicate arbiter
-value inside one command is caught at the index level for plain INSERT /
-DO NOTHING and by the "cannot affect row a second time" check for `DO UPDATE`. A
-keyless table with **no** resolved arbiter (no `ON CONFLICT` target, or a
-refused one) has no arbiter constraint to violate, so the set is not built and
-every row is inserted, exactly as upstream.
+between the rows of one command, so the probes cannot see a delta row written by
+an earlier row of the *same* command. The INSERT loop keeps a per-statement hash
+set of the arbitration keys already claimed, keyed by **typed** column values (so
+`=`-equal rows with different text forms still collide, composite keys included).
+The claim columns are the PK columns, or the resolved non-PK UNIQUE arbiter
+columns; the set is built for any PK table and for a keyless table whose arbiter
+resolves to a single non-partial plain-column UNIQUE index. A row claims its key
+when written (`promo=1/2/3`), not on a skip; a `DO UPDATE` that moves a non-PK
+UNIQUE arbiter column also claims the **post-image** key. A later candidate whose
+key is claimed reproduces native behavior: plain INSERT → `23505`, `DO UPDATE` →
+`21000` (`cardinality_violation`), `DO NOTHING` → skip (first row wins). A keyless
+table with no resolved arbiter builds no set, as upstream.
 
 **Eager NOT NULL / CHECK validation.** The write-redirect short-circuits
-`standard_ExecutorRun()`, so the executor's own `ExecConstraints()` never runs
-for a redirected row; without an explicit check an invalid post-image would be
-stored in the delta and only rejected at apply time. The path therefore calls
-`ExecConstraints()` on the post-image BEFORE `overlay_delta_insert`, so a
-branch-local UPDATE/INSERT/UPSERT fails eagerly with the native SQLSTATE
-(`23502` NOT NULL / `23514` CHECK), message and `Failing row contains (...)`
-detail. For `INSERT ... ON CONFLICT` the check runs on the **candidate** row
-before conflict resolution (mirroring `ExecInsert()`, which validates the
-proposed tuple first) and again on the merged row for a `DO UPDATE` (mirroring
-`ExecUpdate()`), so a candidate that is invalid even though `DO UPDATE` /
-`DO NOTHING` would discard it is still rejected, exactly as in MAIN.
+`standard_ExecutorRun()`, so the executor's `ExecConstraints()` never runs and an
+invalid post-image would land in the delta to be rejected only at apply. The path
+therefore calls `ExecConstraints()` on the post-image BEFORE
+`overlay_delta_insert`, so a branch-local UPDATE/INSERT/UPSERT fails eagerly with
+the native SQLSTATE (`23502` NOT NULL / `23514` CHECK) and detail. For
+`INSERT ... ON CONFLICT` the check runs on the **candidate** row before conflict
+resolution (mirroring `ExecInsert()`) and again on the merged row for a
+`DO UPDATE` (mirroring `ExecUpdate()`), so an invalid candidate is rejected even
+when `DO UPDATE` / `DO NOTHING` would discard it.
 
-**Eager RLS `WITH CHECK` replay.** Row-level security has two halves and they
-arrive by different routes. The **`USING`** half (which rows a role may see or
-target) is injected by the planner as a filter on the scan / DML target, so the
-branch-scan and redirection read sources inherit it automatically and need no
-replay. The **`WITH CHECK`** half (what a new post-image is allowed to look
-like) is *not* a filter: native evaluates it in the executor via
-`ExecWithCheckOptions()` inside `ExecInsert()` / `ExecUpdate()`, right before
-`ExecConstraints()`. Because the write-redirect short-circuits
-`standard_ExecutorRun()`, that call never fires for a redirected row, so without
-an explicit replay a post-image that violates a `WITH CHECK` policy would be
-silently stored in the branch delta even though the identical statement against
-MAIN is rejected. The constraint helper therefore calls
-`ExecWithCheckOptions()` with the **same `WCOKind` native uses on each code
-path**: `WCO_RLS_INSERT_CHECK` on the INSERT candidate (before `ON CONFLICT`
-resolution, mirroring `ExecInsert()`); `WCO_RLS_UPDATE_CHECK` on a plain UPDATE
-*and* on the new image of an `ON CONFLICT DO UPDATE` (native dispatches the
-conflict UPDATE to `ExecUpdate()`, which checks the UPDATE `WITH CHECK`
-policy); and `WCO_RLS_CONFLICT_CHECK` on the *pre-image* the conflict matched
-(native `ExecOnConflictUpdate()` checks the UPDATE `USING` policy against the
-existing tuple, before projecting the new row). The two `ON CONFLICT DO UPDATE`
-kinds are not interchangeable: `WCO_RLS_CONFLICT_CHECK` carries the `USING`
-clause and `WCO_RLS_UPDATE_CHECK` the `WITH CHECK` clause, so replaying only one
-of them — or the wrong one — silently lets a policy-violating branch UPSERT
-through. Both run before `overlay_delta_insert`. It is a no-op when the relation
-has no RLS policies (`ri_WithCheckOptions == NIL`), so it costs nothing on the
-common path.
+**Eager RLS `WITH CHECK` replay.** The **`USING`** half is injected by the
+planner as a filter, so the branch scan and read sources inherit it. The
+**`WITH CHECK`** half runs via `ExecWithCheckOptions()`, which the short-circuit
+skips, so the helper replays it with the **same `WCOKind` native uses**:
+`WCO_RLS_INSERT_CHECK` on the INSERT candidate (before conflict resolution);
+`WCO_RLS_UPDATE_CHECK` on a plain UPDATE *and* on the new image of an
+`ON CONFLICT DO UPDATE`; `WCO_RLS_CONFLICT_CHECK` on the *pre-image* the conflict
+matched (the two are not interchangeable: `CONFLICT_CHECK` carries `USING`,
+`UPDATE_CHECK` carries `WITH CHECK`). All run before `overlay_delta_insert`; a
+no-op without RLS policy.
 
-**INSERT uniqueness pre-check (R21).** Before a promoted INSERT row is written
-into the delta, the redirect probes the branch delta and then MAIN for the same
-row identity, so a branch-local INSERT that duplicates an existing key fails
-eagerly with `23505` before any delta write, instead of silently storing an
-unappliable delta row (the conflict would otherwise surface only at
-`apply_branch`). The check covers **single- and multi-column PKs**: the delta
-probe binds the full serialized PK identity (the composite JSON key *is* the
-delta `key`), and the MAIN probe folds a per-PK-column
-`col = $n::text::<type>` conjunctive `WHERE`. A delta tombstone (`op='D'`) makes
-the MAIN row logically invisible in the branch, so the MAIN probe is skipped and
-a rebirth is permitted (see "Rebirth collapse").
+**INSERT uniqueness pre-check (R21).** Before a promoted INSERT row is written,
+the redirect probes the delta and then MAIN for the same identity, so a
+branch-local INSERT duplicating an existing key fails eagerly with `23505` before
+any delta write (else it would surface only at `apply_branch`). It covers single-
+and multi-column PKs: the delta probe binds the full serialized PK identity (the
+composite JSON key *is* the delta `key`), and the MAIN probe folds a per-PK-column
+`col = $n::text::<type>` `WHERE`. A delta tombstone (`op='D'`) makes the MAIN row
+invisible, so the MAIN probe is skipped and the rebirth is permitted ("Rebirth
+collapse").
 
 **Resolvable non-PK UNIQUE enforcement.** A branch-local plain INSERT or UPSERT
-fall-through that would duplicate a value in a non-primary `UNIQUE` index is
-rejected eagerly with `23505`, matching native PostgreSQL, instead of being
-stored in the delta and surfacing only at `apply_branch`. The probe binds the
-indexed columns as text against the branch delta (live `I`/`U` rows) and then the
-shadow-aware MAIN side, and — as the command counter does not advance between
-rows of one command — a per-statement "claimed" set catches a duplicate proposed
-by an earlier row of the same statement (the same device the arbiter path uses
-for its PK / arbiter key). Only plain-column, non-partial indexes are probed; an
-expression or partial index is not resolvable by the text check, so a violation
-of one is not caught here and surfaces at apply, like any other branch-local
-write the redirect cannot model.
+fall-through that would duplicate a non-primary `UNIQUE` value is rejected
+eagerly with `23505`, matching native, instead of surfacing only at apply. The
+probe binds the indexed columns as text against the delta (live `I`/`U` rows) and
+the shadow-aware MAIN side, plus the per-statement claimed set (the command
+counter does not advance between rows of one command). Only plain-column,
+non-partial indexes are probed; an expression or partial index is not resolvable
+and surfaces at apply.
 
-**Eager UPDATE uniqueness.** `CMD_UPDATE` builds the same per-statement set and,
-before writing each merged post-image, probes every resolvable non-PK `UNIQUE`
-index, **excluding the row being rewritten** by its MAIN anchor ctid and its
-delta key. That exclusion is what keeps an UPDATE that leaves the `UNIQUE` column
-untouched legal: without it, the row's own MAIN anchor (which still holds the OLD
-values) or its pre-existing delta row (the PRE-image) would match and raise a
-spurious `23505`. An UPSERT `DO UPDATE` post-image is enforced identically, with
-the conflicted source row excluded the same way.
+**Eager UPDATE uniqueness.** `CMD_UPDATE` probes every resolvable non-PK `UNIQUE`
+index for each merged post-image, **excluding the row being rewritten** by its
+MAIN anchor ctid and its delta key — without that exclusion the row's own anchor
+(old values) or pre-image delta row would raise a spurious `23505`. An UPSERT
+`DO UPDATE` post-image is enforced identically.
 
-**DEFERRABLE INITIALLY DEFERRED indexes are not eagerly enforced.** An index
-declared `UNIQUE ... DEFERRABLE INITIALLY DEFERRED` is checked by native
-PostgreSQL only at COMMIT, so a transaction may legally hold a transient
-duplicate it then resolves (INSERT a second row carrying the value, DELETE the
-older one). The redirect's eager `23505` probes — the plain-INSERT/UPDATE
-pre-checks and the arbiter residual scan — are suppressed for such an index, so
-the branch write is accepted and the duplicate, if the transaction never
-resolves it, is rejected by MAIN's real constraint at `apply_branch` instead.
-The skip must read the *runtime* mode: `pg_index.indimmediate` alone is
-`!condeferrable`, so it is `false` for both INITIALLY DEFERRED and INITIALLY
-IMMEDIATE; the redirect therefore looks up `pg_constraint.condeferred` for the
-index's constraint and skips only when it is `true`. A `DEFERRABLE INITIALLY
-IMMEDIATE` or `NOT DEFERRABLE` index is checked at end of statement and stays
-eager (PostgreSQL exposes no runtime API to observe a `SET CONSTRAINTS`
-override, so the declared mode is what the redirect models).
+**DEFERRABLE INITIALLY DEFERRED** indexes are checked by native only at COMMIT,
+so the redirect's eager `23505` probes are suppressed for them and a transient
+duplicate is left to MAIN's real constraint at apply. The skip reads the runtime
+mode from `pg_constraint.condeferred` (not `pg_index.indimmediate`, which is
+`false` for both DEFERRED and IMMEDIATE); `DEFERRABLE INITIALLY IMMEDIATE` and
+`NOT DEFERRABLE` stay eager.
 
-**A not-ready index is not eagerly enforced.** Native `ExecInsertIndexTuples`
-skips every index whose `IndexInfo.ii_ReadyForInserts` is `false`
-(`pg_index.indisready = false`), so such an index enforces nothing — the
-classic case is a `UNIQUE` index left behind, still not ready, by an aborted
-`CREATE INDEX CONCURRENTLY`. `RelationGetIndexList()` still returns it, so the
-redirect's eager `23505` probes (the plain-INSERT/UPDATE pre-checks, the arbiter
-residual scan, and the same-claim set) apply the same `ii_ReadyForInserts` gate;
-without it they would raise a spurious `23505` for a write native accepts.
+**A not-ready index is not eagerly enforced.** Native skips any index with
+`ii_ReadyForInserts = false`; the redirect's probes apply the same gate, else
+they would raise a spurious `23505` for a write native accepts (classic case: a
+`UNIQUE` left not-ready by an aborted `CREATE INDEX CONCURRENTLY`).
 
 **Arbiter selection and the eager residual check.** `ON CONFLICT (target)`
 resolves to exactly one arbiter index. A **PK arbiter** keeps the fast
-`d.key` / PK-ctid probe; a **non-primary UNIQUE arbiter** (keyed or keyless)
-rebinds both phases to the arbiter columns, and the delta row is written under
-the *conflicted* row's real identity, never the proposed one. An arbiter that
-does **not** resolve to exactly one **non-partial** UNIQUE index over plain
-columns — an expression index, a **partial** index, or several inferred
-indexes — is **refused (0A000) for both keyless and keyed tables**: the plain
-column probe cannot honour an index predicate or an expression, so proceeding
-would silently match a row outside the predicate's domain (a spurious
-`DO NOTHING` skip, or a `DO UPDATE` against a row the statement never named).
-A **targetless** `DO NOTHING` (`arbiterIndexes == NIL`) carries no arbiter:
-native checks *every* unique index, so the dispatch scans the PK and every
-other resolvable plain-column, non-partial unique index, and a hit is a skip.
+`d.key` / PK-ctid probe; a **non-primary UNIQUE arbiter** rebinds both phases to
+the arbiter columns and writes the delta under the *conflicted* row's real
+identity. An arbiter that does **not** resolve to exactly one non-partial UNIQUE
+index over plain columns (expression, partial, or several inferred) is **refused
+(0A000)** for both keyed and keyless tables. A **targetless** `DO NOTHING`
+scans the PK and every other resolvable plain-column, non-partial unique index.
+When the arbiter does not match, the PK is re-checked through the R21 path and
+every remaining resolvable unique index through a delta+MAIN probe, so a native
+`23505` is raised before any delta write.
 
-Once the arbiter does **not** match, a targeted `ON CONFLICT` proceeds with the
-INSERT, and native hard-errors `23505` if the candidate violates the PK (which a
-non-primary arbiter leaves unprobed) or any *other* unique index (the arbiter
-does not cover them). The redirect reproduces this eagerly: the PK is re-checked
-through the R21 path (tombstone-aware rebirth included) and every remaining
-resolvable unique index through a delta+MAIN probe, so the violation is raised
-before any delta write instead of being deferred to apply. For this *residual*
-scan, expression and partial indexes are skipped, as they are everywhere: they
-are not resolvable by the plain-column text probe, so their violation is not
-caught here and surfaces at apply.
-
-**Pure-delta target rows (synthetic ctid).** A row that exists only in the delta
+**Pure-delta target rows (synthetic ctid).** A row existing only in the delta
 (op `I`/`U`, no MAIN baseline) has no physical ctid, so the DML-target BranchScan
 stamps it with a **synthetic ctid** (block `OB_SYNTH_CTID_BLOCK`, offset = the
-1-based index of that row's delta key in the scan's recorded key list). The
-redirect loop sees `slot_get_ctid_cstr()` report "no ctid" for such a row, calls
-`overlay_dml_target_pure_delta_key()` to resolve the recorded key, reconstructs
-the pre-image from the delta payload, and processes the row **inline** in the
-same loop as a MAIN-anchored one — same SET-merge / post-image / eager-constraint
-path, then `overlay_delta_insert` with `op='U'`/`'D'` and the stored key as the
-identity. The statement's own join/qual filtering has already been applied by the
-executor before the subplan yields the row, so every row that reaches the
-redirect is one the DML actually targets: there is no separate qual pass and no
-whole-table special case. The DML target is bounded to `OB_SYNTH_MAX_IDX`
-pure-delta rows per statement.
+1-based index of the row's delta key in the scan's key list). The redirect loop
+sees "no ctid" from `slot_get_ctid_cstr()`, calls
+`overlay_dml_target_pure_delta_key()` to resolve the key, reconstructs the
+pre-image from the delta payload, and processes the row **inline** like a
+MAIN-anchored one (same SET-merge / post-image / eager-constraint path, then
+`overlay_delta_insert` with `op='U'`/`'D'` and the stored key). The executor has
+already applied the statement's join/qual filtering, so every row reaching the
+redirect is one the DML targets — no separate qual pass, no whole-table special
+case. The DML target is bounded to `OB_SYNTH_MAX_IDX` such rows per statement.
 
-**RETURNING** captures the affected rows into slots in `es_query_cxt` and replays
-them through the plan's `DestReceiver`. Because the write path short-circuits
-`standard_ExecutorRun()`, the receiver lifecycle is **not** driven by the
-executor here: the replay must bracket `receiveSlot()` with
-`dest->rStartup(dest, operation, tupDesc)` and `dest->rShutdown(dest)` exactly as
-`standard_ExecutorRun()` does for a `sendTuples` plan. This is load-bearing for
-any receiver that allocates state in `rStartup` — SPI's `DestSPI` creates its
-`SPITupleTable` there, so omitting it makes `spi_printtup()` abort with
-"improper call to spi_printtup" (plpgsql `DML ... RETURNING ... INTO`), and a
-zero-row write additionally fails SPI's tuple-count check because no tuple table
-was created. The bracket runs whenever the plan `hasReturning`, including the
-zero-row case.
+**RETURNING** captures the affected rows into `es_query_cxt` slots and replays
+them through the plan's `DestReceiver`. Since the write path short-circuits
+`standard_ExecutorRun()`, the replay must itself bracket `receiveSlot()` with
+`rStartup` / `rShutdown` as `standard_ExecutorRun()` does for a `sendTuples`
+plan. This is load-bearing for a receiver that allocates in `rStartup` — SPI's
+`DestSPI` creates its `SPITupleTable` there, so omitting it aborts
+`spi_printtup()` with "improper call to spi_printtup" (plpgsql
+`DML ... RETURNING ... INTO`) and breaks the zero-row tuple-count check. The
+bracket runs whenever the plan `hasReturning`, including zero rows.
 
 **EXPLAIN ANALYZE root-node instrumentation.** The same short-circuit means the
-executor never runs the ModifyTable node's `ExecProcNode`, so the node's
-`Instrumentation` is never started and EXPLAIN ANALYZE prints the root node as
-`(never executed)`. The replay therefore brackets itself with one
-`InstrStartNode(mt->ps.instrument)` / `InstrStopNode(mt->ps.instrument, rows)`
-pair (rows = the RETURNING cardinality, 0 without RETURNING) so the node folds to
-`actual rows=N loops=1`. On the UPSERT path the two counters `nodeModifyTable.c`
-maintains are reproduced by hand: `InstrCountTuples2` for every proposed row that
-found a conflict (whether DO UPDATE applied it or DO NOTHING / `WHERE false`
-skipped it) and `InstrCountFiltered1` for a conflict removed by the
-`DO UPDATE ... WHERE` filter. That makes `Tuples Inserted` (source rows −
-conflicts), `Conflicting Tuples` and `Rows Removed by Conflict Filter` match
-stock. All calls are no-ops without instrumentation (`instrument == NULL`).
+ModifyTable node's `ExecProcNode` never runs, so its `Instrumentation` is never
+started and EXPLAIN ANALYZE prints the root as `(never executed)`. The replay
+brackets itself with one `InstrStartNode` / `InstrStopNode(rows)` pair (rows =
+RETURNING cardinality, 0 without RETURNING). On the UPSERT path it also
+reproduces the two `nodeModifyTable.c` counters by hand: `InstrCountTuples2` per
+proposed row that found a conflict, `InstrCountFiltered1` per conflict removed by
+`DO UPDATE ... WHERE`, so `Tuples Inserted`, `Conflicting Tuples` and
+`Rows Removed by Conflict Filter` match stock. No-ops without instrumentation.
 
 A UPSERT whose `DO UPDATE SET` targetlist touches a PK column is refused
 (`0A000`, promo 2/3) before any delta write: the delta row is keyed by the
 conflict identity (pre-image PK), so a mutated post-image PK would desync
 the delta key from the payload, exactly as on the plain UPDATE path.
 
-**Slot aliasing: `WHERE` evaluation and the promo SET-merge.** Both the
+**Slot aliasing: `WHERE` evaluation and the promo SET-merge.** The
 `DO UPDATE ... WHERE` predicate and the promo 2/3 `SET` projection run with the
 ModifyTable per-tuple `ExprContext` bound to slots the write path does not own:
-`ecxt_scantuple` is the caller's live pre-image slot and `ecxt_innertuple` is
-the plan's EXCLUDED slot (the subplan's current-row slot). Both are consumed
-again afterwards, and on a **multi-row** UPSERT the EXCLUDED slot is the very
-same subplan slot that `ExecProcNode` refills for the *next* row. The evaluation
-must therefore save and restore the incoming `ecxt_*` pointers rather than
-`ExecClearTuple` them. Clearing marks the caller's slot empty — `TupIsNull()`
-then misreports a populated row as NULL (the `WHERE` case), and on the following
-promo 2/3 row it releases the tuple behind the freshly fetched row's EXCLUDED
-values, so a varlena `EXCLUDED.*` read faults on freed memory (the multi-row
-`SET` case, observed as "compression method lz4 not supported"). Any slot handed
-to an `ExprContext` and read afterwards follows this save/restore discipline.
+`ecxt_scantuple` is the caller's live pre-image, `ecxt_innertuple` the plan's
+EXCLUDED slot (the subplan's current-row slot, refilled by `ExecProcNode` for the
+*next* row on a multi-row UPSERT). The evaluation must therefore save and restore
+the incoming `ecxt_*` pointers rather than `ExecClearTuple` them: clearing makes
+`TupIsNull()` misreport a populated row (the `WHERE` case), and on the next row
+releases the tuple behind the freshly fetched EXCLUDED values, so a varlena
+`EXCLUDED.*` read faults on freed memory (the multi-row `SET` case). Any slot
+handed to an `ExprContext` and read afterwards follows this discipline.
 
 ### 1.7 Incremental read path
 
@@ -735,85 +498,83 @@ BPCHAR / NUMERIC / TIMESTAMPTZ stay correct (§2).
 ### 1.8 Scope & gating + ACL double-defense
 
 Unsupported objects are rejected at `create_branch` time (0A000/55000). The G01
-support matrix has eleven categories, ordered "most user-harmful first" so the
-first hit is reported: foreign keys; user triggers; partitioned / inherited
-tables; UNLOGGED tables; GENERATED STORED columns; any relkind other than
-ordinary table (`r`) / sequence (`S`) / btree index (`i`) (foreign tables,
-views, matviews, …); a non-deterministic (ICU) collation on a PRIMARY KEY
-column; a `citext` PRIMARY KEY column (reached through any chain of domain
-(`typbasetype`) and array (`typelem`) wrappers — e.g. `citext[]`, a domain over
-`citext`, a domain over `citext[]`, or an array of such a domain) — both of the
-last two because their equality classes cannot be
-represented by a text delta key (§1.5); a PRIMARY KEY declared DEFERRABLE
-INITIALLY DEFERRED (single- or multi-column); and an EXCLUDE constraint. The
-collation and `citext` probes test only the PK's **key** columns
-(`i.indkey[0:i.indnkeyatts-1]`), so an INCLUDE (non-key) column of the PK — which
-never participates in uniqueness — is not a PK column and stays legal (§1.5). The
-deferred PK is refused because
-the delta's identity key **is** the serialized PK, so the delta — being keyed on
-`(branch_id, relid, key)` — cannot hold the transient duplicate PK that native
-tolerates by deferring the uniqueness check to COMMIT; an INITIALLY IMMEDIATE PK
-is checked at end of statement and stays supported. The EXCLUDE constraint is
-refused because native enforces it immediately (23P01 on the offending
-statement), but the redirect's eager probe only rebinds plain-column UNIQUE
-indexes to a text check and cannot model an arbitrary exclusion operator, so a
-violating write would land silently in the delta and surface only at
-`apply_branch`. The
-guard checks cheapest-first (relkind, `relispartition`, user
-triggers, foreign keys, then no-PK). The per-DML executor guard validates only
-the statement's DML **target** relations (the `ModifyTable` result relations):
-a range-table entry that is merely read — the FROM/USING side of `INSERT ...
-SELECT` / `UPDATE ... FROM` / `DELETE ... USING` — is not a target and is read
-through the ordinary overlay path (BranchScan injects for every read RTE, §2.5),
-so a managed read source sees this branch's writes. A no-PK read source is
-skipped by BranchScan's own no-PK test, so it reads MAIN and does not abort the
-statement. A utility-hook gate intercepts user DDL with
-a session-private TEMP whitelist. At the very top of the executor intercept,
-`COPY FROM`, `MERGE` and data-modifying CTEs raise 0A000; a write that reaches
-`standard_ExecutorRun` without the redirect raises ERROR 55000 (write-through
-choke).
+support matrix has **eleven categories**, checked "most user-harmful first" so
+the first hit is reported:
+
+1. Foreign keys.
+2. User triggers.
+3. Partitioned tables (`relkind` `p`/`I` or `relispartition`).
+4. Inherited tables (`pg_inherits`).
+5. UNLOGGED tables.
+6. `GENERATED STORED` columns.
+7. Any `relkind` other than ordinary table (`r`) / sequence (`S`) / btree index
+   (`i`) — foreign tables, views, matviews, …
+8. A non-deterministic (ICU) collation on a PRIMARY KEY column.
+9. A `citext` PRIMARY KEY column, reached through any chain of domain
+   (`typbasetype`) and array (`typelem`, `typlen = -1`) wrappers — e.g. `citext[]`,
+   a domain over `citext`, a domain over `citext[]`, an array of such a domain.
+10. A PRIMARY KEY declared `DEFERRABLE INITIALLY DEFERRED`.
+11. An EXCLUDE constraint.
+
+Categories 8 and 9 are refused because their equality classes cannot be
+represented by a canonical text delta key (§1.5); both probes test only the PK's
+**key** columns (`i.indkey[0:i.indnkeyatts-1]`), so an INCLUDE (non-key) column
+stays legal. Category 10 is refused because the delta identity key **is** the
+serialized PK, so the delta — keyed on `(branch_id, relid, key)` — cannot hold
+the transient duplicate PK that native tolerates by deferring the check to COMMIT
+(an `INITIALLY IMMEDIATE` PK is checked at end of statement and stays supported).
+Category 11 is refused because native enforces it immediately (23P01) but the
+redirect's eager probe only rebinds plain-column UNIQUE indexes to a text check
+and cannot model an arbitrary exclusion operator, so a violating write would land
+silently in the delta and surface only at `apply_branch`.
+
+The per-DML executor guard validates only the statement's DML **target**
+relations (the `ModifyTable` result relations) and checks cheapest-first
+(relkind, `relispartition`, user triggers, foreign keys, then no-PK). A
+range-table entry that is merely read — the FROM/USING side of `INSERT ...
+SELECT` / `UPDATE ... FROM` / `DELETE ... USING`, or a subquery read source — is
+not a target and is served by the ordinary overlay path (BranchScan injects for
+every read RTE, §2.5), so a managed read source sees this branch's writes; a
+no-PK read source is skipped by BranchScan's own no-PK test and reads MAIN. A
+utility-hook gate intercepts user DDL via a session-private TEMP whitelist. At
+the very top of the executor intercept `COPY FROM`, `MERGE` and data-modifying
+CTEs raise 0A000; a managed write that reaches `standard_ExecutorRun` without the
+redirect raises 55000 (write-through choke).
 
 **Row-locking clause gate.** A `SELECT ... FOR UPDATE/SHARE` over a
-branch-managed relation also raises 0A000. A locking clause makes the planner
-emit a `PlanRowMark` with strength `LCS_FORUPDATE` / `LCS_FORSHARE` /
-`LCS_FORNOKEYUPDATE`, and the `LockRows` node then calls `heap_lock_tuple()` on
-the ctid of every returned row. BranchScan emits overlay rows through a virtual
-slot that carries no physical MAIN ctid, and a pure-delta row has no MAIN heap
-row at all, so that call trips the `ItemPointerIsValid` assertion and aborts the
-backend. Refusing is also semantically right: branch writes land in the delta
-store and never touch MAIN rows, so a MAIN tuple lock is meaningless. The guard
-lives in `ob_branchscan_begin` (the point a BranchScan is initialised for the
-locked relation) and inspects `EState.es_plannedstmt->rowMarks`; it fires only
-for a real locking clause (`strength != LCS_NONE`). The `ROW_MARK_REFERENCE`
-row marks the planner adds for the **read** side of `UPDATE` / `DELETE` /
-`MERGE` carry `LCS_NONE` and pass through untouched, so in-branch DML keeps
-working.
+branch-managed relation raises 0A000: the planner emits a `PlanRowMark`
+(`LCS_FORUPDATE` / `LCS_FORSHARE` / `LCS_FORNOKEYUPDATE`) and the `LockRows` node
+calls `heap_lock_tuple()` on the ctid of every returned row, but BranchScan emits
+overlay rows through a virtual slot with no physical MAIN ctid (a pure-delta row
+has no MAIN heap row at all), so that call trips `ItemPointerIsValid` and aborts
+the backend. Refusing is also semantically right — branch writes land in the
+delta, so a MAIN tuple lock is meaningless. The guard lives in
+`ob_branchscan_begin`, inspects `EState.es_plannedstmt->rowMarks`, and fires only
+for a real locking clause (`strength != LCS_NONE`); the `ROW_MARK_REFERENCE`
+marks the planner adds for the read side of `UPDATE` / `DELETE` / `MERGE` carry
+`LCS_NONE` and pass through, so in-branch DML keeps working.
 
-**System-column gate.** Only `ctid` (a row's MAIN storage anchor) and `tableoid`
-(the relation OID) are meaningful on a branch scan slot; the remaining system
-columns (`xmin` / `xmax` / `cmin` / `cmax`) describe a physical storage tuple
-that no branch row owns, so reading them is either a generic
-`tts_virtual_getsysattr` "cannot retrieve a system column in this context" error
-(plain SELECT) or a silent `0` off a heap-backed DML-target slot — the latter
-made `DELETE ... WHERE xmin = 0` match and delete **every** row. `ob_branchscan_begin`
-therefore walks the scan node's own targetlist and qual for a negative-attno
-`Var` of the scan relid (excluding `ctid` / `tableoid`) and raises `0A000` at
-plan-unpack time, mirroring the COPY / MERGE / FOR UPDATE gates.
+**System-column gate.** Only `ctid` (a row's MAIN anchor) and `tableoid` are
+meaningful on a branch scan slot; the other system columns (`xmin` / `xmax` /
+`cmin` / `cmax`) describe a physical storage tuple no branch row owns, so reading
+them is either a generic `tts_virtual_getsysattr` error (plain SELECT) or a
+silent `0` off a heap-backed DML-target slot — the latter made `DELETE ... WHERE
+xmin = 0` delete **every** row. `ob_branchscan_begin` therefore walks the scan's
+targetlist and qual for a negative-attno `Var` of the scan relid (excluding
+`ctid` / `tableoid`) and raises `0A000` at plan-unpack time.
 
-**ACL double-defense** — branch administration is privileged. The SQL
-layer grants DML on `pg_branch` / `pg_branch_delta` only to
-`overlay_branch_administrators` (delta is revoked from PUBLIC — R22
-business-data no-leak); the C layer runs `ob_acl_check_lifecycle()` as the
-first line of every SQL-callable wrapper, raising a uniform 42501 on
-denial. The `public.*` synonyms are `SECURITY INVOKER` with a fixed
-`search_path` and are not the enforcement point. Effective identities:
-superuser, or a member of the reserved NOLOGIN role
-`overlay_branch_administrators`. CREATE/USE/APPLY/DISCARD all require that
-identity (the branch catalogs they touch are DML-able only by it, so a
-plainer caller could never complete the work); exiting to Main is open to
-everyone. The `pg_branch.owner` column is provenance metadata, not an
-authority grant. apply/discard are idempotent, and a discarded row is kept
-as `state='discarded'` for audit.
+**ACL double-defense.** Branch administration is privileged. The SQL layer
+grants DML on `pg_branch` / `pg_branch_delta` only to
+`overlay_branch_administrators` (delta revoked from PUBLIC — R22 business-data
+no-leak); the C layer runs `ob_acl_check_lifecycle()` as the first line of every
+SQL-callable wrapper, raising a uniform 42501 on denial. The `public.*` synonyms
+are `SECURITY INVOKER` with a fixed `search_path` and are not the enforcement
+point. Effective identities: superuser, or a member of the reserved NOLOGIN role
+`overlay_branch_administrators`. CREATE/USE/APPLY/DISCARD all require it (the
+branch catalogs they touch are DML-able only by it); exiting to Main is open to
+everyone. `pg_branch.owner` is provenance metadata, not an authority grant.
+apply/discard are idempotent, and a discarded row is kept as `state='discarded'`
+for audit.
 
 ---
 
@@ -856,14 +617,14 @@ emitted on demand, so `LIMIT`/cursors stop early; order is "Pass 1 in MAIN order
 Pass 2 in delta append order". Cost O(M log M + N log M).
 
 **Emitted slot system columns.** An overlay row is synthesised (a virtual tuple
-on a plain SELECT, a heap tuple on a DML target), so it carries no storage
-identity of its own. The scan therefore sets `tts_tableOid` to the relation OID
-and `tts_tid` to the row's MAIN anchor, **after** the slot is stored (the virtual
-`clear()` resets both fields): a MAIN-origin or merged row inherits its MAIN
-`ctid`, while a pure-delta orphan (no MAIN row) keeps an invalid `ctid` so a
-`WHERE ctid = ...` predicate is a safe no-op. Leaving them unset made a plain
-`tableoid` read `0` and a `DELETE ... WHERE ctid IN (SELECT ctid FROM t)`
-silently match nothing; the other system columns are gate-rejected (§1.8).
+on a plain SELECT, a heap tuple on a DML target) and so carries no storage
+identity of its own. The scan sets `tts_tableOid` to the relation OID and
+`tts_tid` to the row's MAIN anchor **after** the slot is stored (a virtual
+`clear()` resets both): a MAIN-origin or merged row inherits its MAIN `ctid`,
+while a pure-delta orphan keeps an invalid `ctid` so `WHERE ctid = ...` is a
+safe no-op. Leaving them unset made a plain `tableoid` read `0` and a
+`DELETE ... WHERE ctid IN (SELECT ctid FROM t)` match nothing; the other system
+columns are gate-rejected (§1.8).
 
 ### 2.3 P0 PK-equality fast path (`WHERE pk = const`)
 
@@ -891,59 +652,44 @@ re-filtered by `scan.plan.qual`. Correctness rests on `scan.plan.qual` always
 re-checking and on the Pass 2 orphan rule restoring rows moved into range by a
 branch UPDATE.
 
-**Volatile clauses are never pushed down.** A `contain_volatile_functions()`
-guard keeps any volatile clause out of the hidden SPI MAIN query. The clause is
-otherwise evaluated twice — once by the SPI query to select MAIN rows and again
-by `scan.plan.qual` row by row — so the two evaluations can disagree (silently
-dropping the MAIN rows the SPI pass filtered out) and any side effect
-(`nextval()`, ...) fires twice. Stable/immutable clauses are safe: the SPI query
-runs in the same statement and snapshot, so both sites see the same value. The
-guard is exercised by `test/regress/sql/overlay_branch_pushdown.sql`.
-
-**The Pass-1 MAIN prefilter is volatile-gated too.** On the full-table read path
-(`has_pk_pred == false`) the scan may pre-filter MAIN rows with
-`scan.plan.qual` before merging. The same hazard applies: a volatile clause left
-in the prefilter runs once on the raw MAIN row and again by the post-merge
-`ExecQual` on the overlay row, so a side effect fires twice and the two results
-can disagree. A volatile clause therefore also disables the prefilter and is
-evaluated only by the single post-merge `ExecQual`. Note the prefilter exists
-only on the no-PK-clause path — a query carrying a PK clause takes the P0
-point-row fast path (§2.3), which never prefilters — so the two volatile paths
-(PK-clause vs full-table) are pinned separately by PD.6 and PD.7 in
+**Volatile clauses are never pushed down — nor used to pre-filter.** A
+`contain_volatile_functions()` guard keeps a volatile clause out of both the
+hidden SPI MAIN query and the Pass-1 MAIN prefilter. Either site would evaluate
+the clause twice — once there and again by the row-by-row `scan.plan.qual` (the
+post-merge `ExecQual` for the prefilter) — so the two evaluations can disagree
+(silently dropping MAIN rows) and a side effect (`nextval()`, …) fires twice.
+Stable/immutable clauses are safe: same statement, same snapshot, same value. The
+prefilter exists only on the full-table path (`has_pk_pred == false`); a PK
+clause takes the P0 point-row fast path (§2.3). The two volatile paths
+(PK-clause pushdown vs full-table prefilter) are pinned by PD.6 and PD.7 in
 `test/regress/sql/overlay_branch_pushdown.sql`.
 
 ### 2.5 DML-target BranchScan (ACC-1) and read sources
 
 The hook injects for `CMD_SELECT` and for every RTE of a DML that is **read**.
-The UPDATE/DELETE DML *target* baserel (`CMD_UPDATE`/`CMD_DELETE` when the RTE
-is `root->parse->resultRelation`) is injected too and flagged in
-`custom_private`: without it the UPDATE/DELETE subplan scans MAIN rather than the
-overlay, so consecutive in-branch writes break (`SET v = v||'+1'` then
-`SET v = v||'+2'` lands on the MAIN value). This makes `ctid` reachable so WR can
-anchor `old_version`; the emitted slot is a real heap tuple allocated in
-`es_query_cxt` (**not** the scan context, which is deleted before
+The UPDATE/DELETE DML *target* baserel (`root->parse->resultRelation`) is
+injected too and flagged in `custom_private`: without it the subplan scans MAIN
+rather than the overlay, so consecutive in-branch writes break (`SET v =
+v||'+1'` then `SET v = v||'+2'` lands on the MAIN value). It makes `ctid`
+reachable so WR can anchor `old_version`; the emitted slot is a real heap tuple
+allocated in `es_query_cxt` (**not** the scan context, which is deleted before
 `ExecResetTupleTable`). WR's pre-image becomes "MAIN row for anchoring, overlay
 row for values".
 
 A DML-target scan must also let WR act on a **pure-delta** target row (a row the
-**branch itself inserted**, so it exists only in the delta and has no MAIN ctid).
-The scan records the delta key of each Pass 2 orphan it emits and stamps that row
-with a synthetic ctid (`OB_SYNTH_CTID_BLOCK` + a 1-based key index);
-`overlay_dml_target_pure_delta_key()` resolves it back to the key so WR processes
-the row inline (§1.6). The synthetic block is chosen above any real heap block
-number, and a plain `SELECT` (non-DML-target) scan never stamps it, so the
-SELECT path is unaffected.
+branch itself inserted, existing only in the delta with no MAIN ctid): the scan
+records the delta key of each Pass 2 orphan it emits and stamps the row with a
+synthetic ctid (`OB_SYNTH_CTID_BLOCK` + a 1-based key index), which
+`overlay_dml_target_pure_delta_key()` resolves back so WR processes the row
+inline (§1.6). The synthetic block sits above any real heap block, and a plain
+SELECT never stamps it.
 
 Every other RTE of a DML is a read source — the FROM/USING side of
 `UPDATE ... FROM` / `DELETE ... USING` and the source of `INSERT ... SELECT` —
-and is injected the same way, so it sees this branch's writes exactly like a
-standalone `SELECT` or a correlated-subquery read source (a `CMD_SELECT` Query,
-which was always injected). The one RTE deliberately **not** wrapped is the
-`INSERT` target: it is not read at all (its conflict detection runs through WR's
-own SPI probe, not this scan). Injecting the read sources keeps the same read
-consistent whether it is written as a top-level `FROM` or as a subquery; a no-PK
-read source is skipped by the injection's own no-PK test (§1.8), so it still
-reads MAIN.
+and is injected the same way, so it sees this branch's writes like a standalone
+`SELECT`. The one RTE deliberately **not** wrapped is the `INSERT` target: it is
+not read (its conflict detection runs through WR's own SPI probe). A no-PK read
+source is skipped by the injection's own no-PK test (§1.8) and reads MAIN.
 
 ### 2.6 Executor unpacking protocol
 
@@ -974,17 +720,16 @@ The iterator's per-row slot and its copies live in a child context reset on ever
 
 **`PG_TRY`/`PG_CATCH` locals must be `volatile`.** A local written inside a
 `PG_TRY` block and read inside its `PG_CATCH` is *indeterminate* after the
-`longjmp` (C99 7.13.2.1) unless declared `volatile`; the catch can then read the
-initializer (e.g. `false`) and skip a cleanup (`SPI_finish()`, `PopActiveSnapshot()`)
-it must run. Every such flag — `overlay_delta_count()`'s `did_connect`,
+`longjmp` (C99 7.13.2.1) unless `volatile`; the catch can then read the
+initializer and skip a cleanup (`SPI_finish()`, `PopActiveSnapshot()`) it must
+run. Every such flag — `overlay_delta_count()`'s `did_connect`,
 `ob_delta_size_warn_check()`'s `snap_pushed`, the PK point-lookup block's
 `pushed_snap_`/`pop_done_`, `ob_check_publication()`'s `spi_connected` — is
-declared `volatile` for this reason; the missed cleanup otherwise surfaces as a
-`transaction left non-empty SPI stack` / `still active` WARNING at COMMIT.
-`overlay_branch._debug_delta_count_error` (bool, `PGC_SUSET`, default off) is a
-debug hook that makes the internal delta-count statement raise right after
-`SPI_connect()`, driving this cleanup path deterministically in
-`test/regress/sql/overlay_branch_deltastats.sql` (Section F).
+`volatile`; the missed cleanup otherwise surfaces as a `transaction left
+non-empty SPI stack` / `still active` WARNING at COMMIT.
+`overlay_branch._debug_delta_count_error` (bool, `PGC_SUSET`, default off) makes
+the internal delta-count statement raise right after `SPI_connect()`, driving
+this path in `test/regress/sql/overlay_branch_deltastats.sql` (Section F).
 
 ---
 
@@ -1044,30 +789,28 @@ silently.
 **Transaction-end GUC restore (LAYER-1b).** The `overlay_branch.current` assign
 hook re-enters or leaves a branch as a *side effect*, so it must stay safe on
 every path PostgreSQL calls it. `AtEOXact_GUC()` / `AtEOSubXact_GUC()` replay a
-transaction's GUC changes on COMMIT **and on ABORT** — `ROLLBACK`, `ROLLBACK TO
-SAVEPOINT`, and a PL/pgSQL `EXCEPTION` block — and on the abort path
-`AbortTransaction()` / `AbortSubTransaction()` have already set the
-current-transaction state to `TRANS_ABORT`, so `IsTransactionState()` is
-**false**. Any SPI / relation access there (the mode-preserve lookup and
-`use_internal()`) reaches `RelationIdGetRelation()`, whose
-`Assert(IsTransactionState())` fires and `SIGABRT`s the backend. A
-`!IsTransactionState()` guard therefore short-circuits the hook before any SPI:
-if the live context already names `newval` there is nothing to do, otherwise the
-context points at a branch entered inside the aborted (sub)transaction and the
-hook drops to the safe no-branch state with a WARNING. The GUC value itself was
-already written by PostgreSQL and cannot be undone from an assign hook, so
-re-entering the old branch is deliberately not attempted (invariant 4).
+transaction's GUC changes on COMMIT **and on ABORT** (`ROLLBACK`, `ROLLBACK TO
+SAVEPOINT`, a PL/pgSQL `EXCEPTION` block); on the abort path
+`AbortTransaction()` / `AbortSubTransaction()` have already set the state to
+`TRANS_ABORT`, so `IsTransactionState()` is **false**. Any SPI / relation access
+there (the mode-preserve lookup, `use_internal()`) reaches
+`RelationIdGetRelation()`, whose `Assert(IsTransactionState())` fires and
+`SIGABRT`s the backend. A `!IsTransactionState()` guard therefore short-circuits
+the hook before any SPI: if the context already names `newval`, do nothing;
+otherwise it points at a branch entered inside the aborted (sub)transaction and
+the hook drops to the safe no-branch state with a WARNING (the GUC value was
+already restored by PostgreSQL and cannot be undone from an assign hook, so
+re-entering the old branch is deliberately not attempted — invariant 4).
 
-**Abort-restore guard (LAYER-1).** A PL/pgSQL `EXCEPTION` block or any
-(sub)transaction abort replays its GUC changes with the context possibly already
-inactive (throttle / discard / apply kicked the session off the branch and ran
-`exit_cleanup`). Re-entering there would run SPI inside an abort unwind, so the
+**Abort-restore guard (LAYER-1).** An `EXCEPTION` block or (sub)transaction
+abort replays GUC changes with the context possibly already inactive (a kickout
+ran `exit_cleanup`). Re-entering would run SPI inside an abort unwind, so the
 guard returns early — but **only when there is no live transaction**
 (`!IsTransactionState()`). A plain user `SET overlay_branch.current = '<branch>'`
-also runs with an inactive context (e.g. right after an explicit
-`use_branch(NULL)`), and with a live transaction it is *not* a restore: it must
-enter the branch. Gating the guard on `!IsTransactionState()` keeps the abort
-path SPI-free while letting the user SET take effect.
+also runs with an inactive context (e.g. right after `use_branch(NULL)`) yet with
+a live transaction; that is not a restore and must enter the branch. Gating on
+`!IsTransactionState()` keeps the abort path SPI-free while letting the user SET
+through.
 
 **`current_branch()` reflects the context, not the GUC.** The SQL function
 returns the branch the writer is actually on — `overlay_branch_get_current_name()`
@@ -1111,7 +854,7 @@ transaction snapshot (§3.1). Leaving branch mode (`use_branch(NULL)`) stays
 allowed — it only cleans up session state.
 
 **Why `dontWait` (and no upgrade edge).** Making apply/discard block on
-`ExclusiveLock` would reintroduce the historical V0 40P01: a session that wrote
+`ExclusiveLock` would reintroduce the historical 40P01: a session that wrote
 delta (holding `ShareLock`) and then applies/discards the *same* branch requests
 a `ShareLock → ExclusiveLock` upgrade, PostgreSQL's classic unbreakable upgrade,
 and two such sessions deadlock. With a non-blocking acquire the wait-for graph
@@ -1147,29 +890,25 @@ before any SPI, the writer (1) takes the blocking xact-scoped `ShareLock` (§3.3
 and (2) runs a state SELECT that rejects `state != 'active'` with ERROR 55000.
 Every delta write funnels through this one function.
 
-The state SELECT **must not** run on the statement's active snapshot. A single
-long statement (e.g. `INSERT ... SELECT pg_sleep(...)`) can take its snapshot
-before a concurrent apply commits and reach the delta write afterwards, at which
-point its statement snapshot still reads the pre-apply `active` while the branch
-is already terminal — the writer would then append an orphan delta row. The
-check therefore reads a **fresh** snapshot (`read_only = false` →
-`GetTransactionSnapshot()`, recomputed per call under READ COMMITTED), not the
-frozen statement snapshot. It is skipped entirely on the
-`LOCKACQUIRE_ALREADY_HELD` fast path (§3.3): a Share taken earlier in the same
-transaction already verified `active` and pins the state until the transaction
-ends.
+The state SELECT **must not** run on the statement's active snapshot. A long
+statement (e.g. `INSERT ... SELECT pg_sleep(...)`) can take its snapshot before a
+concurrent apply commits and reach the delta write afterwards, when its statement
+snapshot still reads the pre-apply `active` while the branch is already terminal
+— appending an orphan delta row. The check reads a **fresh** snapshot
+(`read_only = false` → `GetTransactionSnapshot()`, recomputed per call under READ
+COMMITTED). It is skipped on the `LOCKACQUIRE_ALREADY_HELD` fast path (§3.3): a
+Share taken earlier in the transaction already verified `active` and pins the
+state to the transaction end.
 
 The lock is what actually freezes `applying` **across sessions**. `applying`
-exists only as the apply transaction's **uncommitted** heap version, so it is
-invisible to every other session's MVCC snapshot — a plain state SELECT cannot
-see it, and `state='applying'` is therefore *not* a cross-session signal on its
-own. An advisory lock, being transaction-scoped rather than MVCC-scoped, is. So a
-writer arriving while an apply is mid-flight blocks on the apply's
-`ExclusiveLock`, resumes only after the apply ends, then reads the committed
-terminal state (`applied`) and is rejected; a writer that got there first makes
-the apply fail fast (its `dontWait` `ExclusiveLock` is refused). Either way the
-invariant holds: no delta row is written while an apply is in progress, and no
-in-flight (uncommitted) delta is ever merged.
+exists only as the apply transaction's **uncommitted** heap version, invisible to
+every other session's MVCC snapshot — a plain state SELECT cannot see it, so
+`state='applying'` alone is *not* a cross-session signal. An advisory lock,
+being transaction-scoped rather than MVCC-scoped, is. A writer arriving mid-apply
+blocks on the apply's `ExclusiveLock`, resumes after it ends, then reads the
+committed `applied` and is rejected; a writer that got there first makes the
+apply fail fast (its `dontWait` `ExclusiveLock` is refused). Either way, no delta
+row is written while an apply is in progress and no in-flight delta is merged.
 
 ### 3.5 Layer 4 - SNAPSHOT vs LIVE mode
 
@@ -1193,16 +932,14 @@ the delta (delta reads use the latest snapshot).
 `overlay_branch.snapshot_max_hold_minutes` (default 10 min) forcibly exits branch
 mode on timeout.
 
-The forced exit is a *local* kickout (no SPI round-trip), so its diagnostic must
-name the TTL reason rather than the generic "invalidated by another session"
-text; the error hint reports `snapshot_max_hold_minutes (R19 TTL)` and the guard
-flag is cleared before the `ereport` so a subsequent error cannot observe it.
-Because `snapshot_max_hold_minutes` is `PGC_POSTMASTER` with a one-minute floor,
-`overlay_branch._debug_snapshot_ttl_seconds` (`int`, `PGC_SUSET`, default -1,
-seconds) overrides the cap at second granularity so the kickout is reachable
-deterministically in a regression test; -1 (default) honours the production cap.
-Both the diagnostic and the debug GUC are exercised by
-`test/regress/sql/overlay_branch_rentry.sql`.
+The forced exit is a *local* kickout (no SPI round-trip), so its diagnostic names
+the TTL reason (hint `snapshot_max_hold_minutes (R19 TTL)`) rather than the
+generic "invalidated by another session" text, and clears the guard flag before
+the `ereport`. `snapshot_max_hold_minutes` is `PGC_POSTMASTER` with a one-minute
+floor, so `overlay_branch._debug_snapshot_ttl_seconds` (`int`, `PGC_SUSET`,
+default -1, seconds) overrides the cap at second granularity to make the kickout
+reachable in a regression test (-1 honours the production cap). Both are
+exercised by `test/regress/sql/overlay_branch_rentry.sql`.
 
 ### 3.6 FR6 BranchScan ReScan freshness
 
@@ -1254,12 +991,10 @@ the delta untouched, so the user can retry.
    block on the same subxact save/restore as the executor-context stack, so an
    error that longjmps past a matching `overlay_*_exit()` cannot leave a flag
    stuck true for the rest of the session (a stuck flag silently disables the
-   overlay and reads fall back to MAIN).
-   Two guard-adjacent changes are **defensive and carry no dedicated regression
-   test**: the planner-hook `PG_TRY`/`PG_FINALLY` wrap (redundant given the
-   subxact save/restore plus the xact reset — its trigger, `is_active()` raising
-   during planning, is not reachable from SQL) and the `SPI_connect`-failure
-   error-prefix correction (an unreachable path).
+   overlay and reads fall back to MAIN). Two guard-adjacent changes are
+   **defensive and carry no dedicated regression test**: the planner-hook
+   `PG_TRY`/`PG_FINALLY` wrap and the `SPI_connect`-failure error-prefix
+   correction (neither trigger is reachable from SQL).
 9. Two-step plan-cache invalidation on branch switch —
    `CacheInvalidateRelcacheAll()` **then** `CommandEndInvalidationMessages()`.
 
@@ -1294,11 +1029,11 @@ fragile under concurrent MAIN writes, §4.5), and **off by default**.
 | `on` | Has PK | PK path (unchanged) |
 | `on` | No PK | one-line WARNING, then ctid path |
 
-The WARNING fires **once per `(session, relid)`** on first branch entry (the
-write-redirect entry or the first scan after `use_branch`), never in the planner
-hook. It states that identity is the physical `(ctid, xmin)`, that concurrent
-UPDATE/DELETE may change a row's ctid and cause a silent delta miss (detected at
-apply time as a conflict), and hints at adding a PRIMARY KEY.
+The WARNING fires **once per `(session, relid)`** on first branch entry
+(write-redirect or first scan after `use_branch`), never in the planner hook:
+identity is the physical `(ctid, xmin)`, concurrent UPDATE/DELETE may move a
+row's ctid and cause a silent delta miss (caught at apply time), and a PRIMARY
+KEY is recommended.
 
 ### 4.3 Anchor identity encoding
 
@@ -1316,25 +1051,24 @@ apply time as a conflict), and hints at adding a PRIMARY KEY.
 
 **Write** uses one unified identity serializer: PK relation → PK serialization
 (status quo); non-PK INSERT with no MAIN origin → `S:<nextseq>`; otherwise
-`A:<ctid>`. The `S:` allocator cannot derive `nextseq` from a durable `MAX()`
-probe alone: the command counter does not advance between the rows of one
-command, so a row written earlier in the *same* command is invisible to the
-probe, every row would mint the same key, and the delta primary key
-`(branch_id, relid, key)` would let the last write overwrite the rest (silent
-row loss). It therefore keeps a per-backend high-water mark per
-`(branch_id, relid)` and takes `1 + max(durable MAX, high-water)`; the mark only
-advances within a command, so a rollback leaves at most a gap, never a
-duplicate. **Read** keeps its 2-pass structure; only identity extraction and
-comparison change — Pass 1 uses the MAIN slot's ctid as `A:<blk>:<off>` with an
-empty typed key (comparator falls back to `strcmp`), and Pass 2 appends leftover
-`op='I'` plus unanchored `A:*` orphans. The planner hook injects only under the
-GUC and **skips** the P0 PK fast path. Pure-delta identity propagation must reuse
-the original `key` carried with each delta row (a rebuilt keyless slot has no
-usable ctid), else repeated UPSERTs mint new keys and duplicate on read.
-**Apply** rebuilds the WHERE clause from the key: `A:` → `ctid =
-'(<blk>,<off>)'::tid`; `S:` → no positioning (pure INSERT); PK JSON → status quo;
-conflict validation reuses the ctid/xmin/`_base` chain, decoupled from the PK;
-the set-based replay joins keyless deltas on that ctid anchor instead of a PK.
+`A:<ctid>`. The `S:` allocator cannot rely on a durable `MAX()` probe alone: the
+command counter does not advance between rows of one command, so earlier
+same-command rows are invisible, every row would mint the same key, and the
+delta PK `(branch_id, relid, key)` would keep only the last (silent row loss).
+It therefore keeps a per-backend high-water mark per `(branch_id, relid)` and
+takes `1 + max(durable MAX, high-water)`; the mark advances only within a
+command, so a rollback leaves a gap at most, never a duplicate. **Read** keeps
+its 2-pass structure; only identity extraction/comparison change — Pass 1 uses
+the MAIN slot's ctid as `A:<blk>:<off>` with an empty typed key (comparator
+falls back to `strcmp`), Pass 2 appends leftover `op='I'` plus unanchored `A:*`
+orphans; the planner hook injects only under the GUC and **skips** the P0 PK
+fast path. Pure-delta identity must reuse the original `key` carried with each
+delta row (a rebuilt keyless slot has no usable ctid), else repeated UPSERTs
+mint new keys and duplicate on read. **Apply** rebuilds the WHERE from the key:
+`A:` → `ctid = '(<blk>,<off>)'::tid`; `S:` → no positioning (pure INSERT); PK
+JSON → status quo; conflict validation reuses the ctid/xmin/`_base` chain,
+decoupled from the PK; the set-based replay joins keyless deltas on that ctid
+anchor.
 
 ### 4.5 Anchor-invalidation triggers
 
@@ -1354,28 +1088,26 @@ mismatch the row falls into the Pass 2 orphan rule (unmatched `A:*` orphans are
 not revived), so ctid reuse degrades to a silent drop rather than a misread.
 
 **Version-chain resolution (read side).** When a concurrent UPDATE moves an
-anchored row to a new ctid, the delta's stale anchor would otherwise go
-unmatched. At scan setup the reader resolves each keyless `A:` anchor along the
-`t_ctid` chain with `heap_get_latest_tid` (under the scan's snapshot) and, when
-the row has moved, registers the delta under the current ctid so Pass 1 still
-matches it. The resolution is guarded: the anchor line pointer must still hold
-the same logical version (its raw `xmin` equals the `old_version` suffix), so a
-recycled line pointer is never re-anchored. It is deliberately read-only — the
-persisted anchor key is left untouched, so apply still reports the moved row as
-a 0A000 conflict. `DELETE`d rows and whole-table rewrites have no `t_ctid`
-successor to follow and keep the silent-drop behavior.
+anchored row, at scan setup the reader follows each keyless `A:` anchor along the
+`t_ctid` chain with `heap_get_latest_tid` (under the scan snapshot) and
+re-registers the delta under the current ctid so Pass 1 still matches it. It is
+guarded (the line pointer must still hold the same logical version — its raw
+`xmin` equals the `old_version` suffix, so a recycled pointer is never
+re-anchored) and read-only (the persisted key is untouched, so apply still
+reports the moved row as 0A000). `DELETE`d rows and whole-table rewrites have no
+`t_ctid` successor and keep the silent-drop behavior.
 
 Rewrite-type DDL is blocked while a branch is active, but during the inactive
 window (after exit, before apply) it cannot be, so the apply-side `old_version`
 is the only fallback (0A000).
 
 Plain VACUUM / autovacuum does not itself invalidate anchors (it only reclaims
-dead-tuple line pointers, enabling later ctid reuse); the root cause is
-concurrent DML by other sessions. Levers, by cost-effectiveness: add a PRIMARY
-KEY (eliminates it); shorten branch lifetime (linear reduction of the window);
-serialize writers while active (removes the root cause); disable autovacuum on
-the table (cuts only the ctid-reuse path, **does not** improve silent delta
-loss). There is no general "turn off autovacuum to protect anchors" solution.
+dead line pointers, enabling later ctid reuse); the root cause is concurrent DML
+by other sessions. Levers by cost-effectiveness: add a PRIMARY KEY (eliminates
+it); shorten the branch lifetime (linear window reduction); serialize writers
+while active (removes the root cause); disable autovacuum on the table (cuts only
+the ctid-reuse path, **does not** help silent delta loss). There is no general
+"turn off autovacuum to protect anchors" solution.
 
 ### 4.6 Persistence & retention
 
@@ -1384,14 +1116,14 @@ along the version chain and the old tuple is not reclaimed (global `OldestXmin`
 pinned).
 
 - **Approach A — best-effort, no retention (implemented).** Accept the §4.5
-  fragility; a broken anchor is reported cleanly at apply time as 0A000, while the
-  read side may silently drop the delta. Lifetimes are short, blast radius is
+  fragility; a broken anchor is reported at apply time as 0A000 while the read
+  side may silently drop the delta. Lifetimes are short, blast radius is
   `lifetime × table write rate`, and there is no cluster-level side effect.
-- **Approach B — persistent replication slot (not implemented).** A persistent
-  slot holding the branch-creation horizon would pin old tuples into
-  `OldestXmin` at the cost of cluster-wide VACUUM suppression (bloat) and HOT
-  invalidation. It is **explicitly not implemented** — no switch, no code path; if
-  added later it must be an independent GUC with a max-hold TTL auto-release.
+- **Approach B — persistent replication slot (not implemented).** A slot holding
+  the branch-creation horizon would pin old tuples into `OldestXmin` at the cost
+  of cluster-wide VACUUM suppression (bloat) and HOT invalidation. **Explicitly
+  not implemented** — no switch, no code path; if added it must be an independent
+  GUC with a max-hold TTL auto-release.
 
 ### 4.7 Scope
 
@@ -1400,43 +1132,38 @@ Approach A); the identity serializer, the read-side anchor `xmin` check and
 version-chain resolution, apply positioning and conflict validation, the
 per-`(session, relid)` WARNING, and `INSERT ... ON CONFLICT` (see below).
 
-**Keyless UPSERT.** A no-PK table arbitrates a conflict on the UNIQUE constraint
-the statement names, not on the ctid identity that keys the delta. The redirect
-reuses the PK path's two-phase detector with its probes rebound to the arbiter
-columns, so all downstream promotion and apply behaviour is unchanged:
+**Keyless UPSERT.** A no-PK table arbitrates on the UNIQUE constraint the
+statement names, not on the ctid identity that keys the delta; the redirect
+reuses the PK path's two-phase detector with probes rebound to the arbiter
+columns, so downstream promotion and apply behaviour is unchanged:
 
 - the arbiter must resolve to exactly one UNIQUE index (multi-column allowed);
-  several candidate indexes, or an expression index, keep the 0A000 guard;
+  several candidates or an expression index keep the 0A000 guard;
 - phase one matches a delta row whose stored image carries the proposed arbiter
-  values, restricted to the live insert/update states (a tombstone stores no
-  image, so it is never matched here — see the limitation below);
+  values, restricted to live I/U states (a tombstone stores no image, so it is
+  never matched here);
 - phase two matches a MAIN row carrying the same arbiter values;
-- a NULL arbiter value follows the UNIQUE index's null handling: under the
-  default NULLS DISTINCT index it matches nothing, so the statement degrades to
-  a plain INSERT, while under a NULLS NOT DISTINCT index it matches an existing
-  NULL row. The probe therefore picks `=` (NULLS DISTINCT) or `IS NOT DISTINCT
-  FROM` (NULLS NOT DISTINCT) per the index's `ii_NullsNotDistinct`, and always
-  binds the value as a real SQL NULL — a NULL arbiter column passed as a bogus
-  datum once crashed the server when SPI dereferenced it;
-- on a MAIN hit the delta is re-anchored to that row's ctid with its version
-  token, on a delta hit the existing delta key and version are reused, and with
-  no hit the row takes a synthetic key as a plain insert;
-- a branch-local DELETE frees the arbiter value: the tombstone stores no arbiter
-  image, so phase one cannot see it, but the phase-two MAIN probe drops any row
-  the delta shadows (its token equals a delta `old_version`), so the later
-  UPSERT rebirths the row — a plain insert under a fresh synthetic key, exactly
-  like the keyed path (see "Delta-first shadow", §1.6).
+- a NULL arbiter follows the index's null handling: NULLS DISTINCT (default)
+  matches nothing → plain INSERT; NULLS NOT DISTINCT matches an existing NULL
+  row. The probe picks `=` / `IS NOT DISTINCT FROM` per `ii_NullsNotDistinct`
+  and always binds a real SQL NULL (a bogus datum once crashed SPI);
+- a MAIN hit re-anchors the delta to that row's ctid + version token; a delta hit
+  reuses the existing delta key/version; no hit takes a synthetic key as a plain
+  insert;
+- a branch-local DELETE frees the arbiter value: the tombstone has no image so
+  phase one misses it, but the phase-two MAIN probe drops any row the delta
+  shadows (token equals a delta `old_version`), so a later UPSERT rebirths it
+  under a fresh synthetic key — like the keyed path ("Delta-first shadow", §1.6).
 
 **Unsupported (existing 0A000 style):** keyless + partitioned / foreign-key /
 `MERGE` / `COPY FROM` / DML-CTE, and a keyless UPSERT whose arbiter does not
 resolve to exactly one UNIQUE index; consistency under concurrent `DELETE` /
-whole-table rewrites (silent drop on the read side, apply error as fallback).
-Concurrent branch-only INSERTs from **different sessions** into the same keyless
-table are likewise unsafe: the `S:` high-water mark is per-backend, so two
-sessions can mint the same `S:<seq>` and the delta `ON CONFLICT` upsert silently
-keeps only one row. Within a single command the per-backend mark is exact (the
-common case); cross-session collisions need the writers to be serialized, or a
-PRIMARY KEY, exactly like the anchor fragility above.
+whole-table rewrites (read side silent drop, apply error as fallback). Concurrent
+branch-only INSERTs from **different sessions** are likewise unsafe: the `S:`
+high-water mark is per-backend, so two sessions can mint the same `S:<seq>` and
+the delta upsert silently keeps one row. Within one command the mark is exact
+(the common case); cross-session collisions need serialized writers or a PRIMARY
+KEY, like the anchor fragility above.
 
 ---
 
@@ -1467,7 +1194,7 @@ UPDATE/DELETE also store the previous image as `_base` — so a U/D row is rough
 ### 5.2 Identified bottlenecks / first-round measurement conclusions
 
 Environment: PG 17.11, `max_parallel_workers_per_gather=0` (**required**),
-`N=200000, M=20000`, serial (metrics M1..M8 in §5.8). **The read bottleneck is
+`N=200000, M=20000`, serial (metrics M1..M10 in §5.8). **The read bottleneck is
 not delta size but a per-row constant overhead plus a session memory leak** — an
 empty branch (`M=0`) is already ~440× a native scan.
 
@@ -1530,19 +1257,18 @@ row, version token, `_base` probe, `_base` compare, DML) with two pure wastes:
 the fetch materialized the whole row while only ctid + xmin were needed, and the
 token re-queried the heap for those two values.
 
-- **Stage A (per-row merge).** Compress key→WHERE to one SPI (WHERE assembled in
-  C), merge the fetch + version into a single `SELECT ctid, xmin ... FOR UPDATE
-  LIMIT 1`, scan the raw tuple bytes in C for `_base`, and memoize per-relation
-  metadata. A combined probe+compare SQL was a net loss because per-row literals
-  make the plan unusable — measure **planning** time, not SPI count.
+- **Stage A (per-row merge).** Compress key→WHERE to one SPI (WHERE built in C),
+  merge fetch + version into one `SELECT ctid, xmin ... FOR UPDATE LIMIT 1`, scan
+  the raw tuple bytes in C for `_base`, and memoize per-relation metadata. A
+  combined probe+compare SQL was a net loss (per-row literals defeat the plan
+  cache) — measure **planning** time, not SPI count.
 - **Stage B (set-based batching; `overlay_branch.apply_batch`, default `on`).** Per
   `(relid, op)`: a validation SELECT (first conflicting row by `ORDER BY key
-  LIMIT 1`) plus a batched DML (`jsonb_populate_record` + a PK join). Key
-  uniqueness makes op key sets mutually exclusive, preserving D→U→I error
-  precedence; the DML's own row locks replace per-row `FOR UPDATE`, and any
-  conflict rolls back all batched DML. Keyless relations batch through a
-  ctid-anchor join (the `A:<blk>:<off>` key rendered as `m.ctid = ...`) instead
-  of a PK join. Falls back per-row for GUC off / any delta row containing
+  LIMIT 1`) plus batched DML (`jsonb_populate_record` + a PK join). Key uniqueness
+  makes op key sets mutually exclusive, preserving D→U→I error precedence; the
+  DML's own row locks replace per-row `FOR UPDATE`, and any conflict rolls back all
+  batched DML. Keyless relations batch via a ctid-anchor join (`m.ctid = ...`)
+  instead of a PK join. Falls back per-row for GUC off / any delta row with
   `_base`. A 20000-row apply drops from ~1261 ms to ~166 ms (~7×).
 
 Invariants preserved: D→U→I order; per-row optimistic conflict semantics

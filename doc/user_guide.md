@@ -17,10 +17,10 @@
   - [1.4 list_branches() — List Branches](#14-list_branches--list-branches)
   - [1.5 discard_branch() — Discard a Branch](#15-discard_branch--discard-a-branch)
 - [2. Reading and Writing Data Inside a Branch](#2-reading-and-writing-data-inside-a-branch)
-  - [2.1 INSERT](#21-insert)
-  - [2.2 UPDATE](#22-update)
-  - [2.3 DELETE](#23-delete)
-  - [2.4 Overlay Semantics Overview](#24-overlay-semantics-overview)
+  - [2.1 Write Operations (INSERT / UPDATE / DELETE)](#21-write-operations-insert--update--delete)
+  - [2.2 Overlay Semantics Overview](#22-overlay-semantics-overview)
+  - [2.3 DML Reads and Branch-Only Targets](#23-dml-reads-and-branch-only-targets)
+  - [2.4 Eager Constraint Checks](#24-eager-constraint-checks)
   - [2.5 Complete Overlay Example](#25-complete-overlay-example)
   - [2.6 A Branch Cannot See Other Branches' Changes](#26-a-branch-cannot-see-other-branches-changes)
 - [3. Comparing Snapshot vs Live Branch Semantics](#3-comparing-snapshot-vs-live-branch-semantics)
@@ -323,30 +323,19 @@ Users do not need to change their DML syntax.
 SELECT use_branch('agent_workspace');
 ```
 
-### 2.1 INSERT
+### 2.1 Write Operations (INSERT / UPDATE / DELETE)
+
+The DML syntax is unchanged; each statement writes only to the branch delta.
 
 ```sql
-INSERT INTO products VALUES (4, 'Date', 30);
-INSERT 0 1
-```
-
-### 2.2 UPDATE
-
-```sql
-UPDATE products SET price = 100 WHERE id = 1;
-UPDATE 1
-```
-
-### 2.3 DELETE
-
-```sql
-DELETE FROM products WHERE id = 2;
-DELETE 1
+INSERT INTO products VALUES (4, 'Date', 30);   -- INSERT 0 1
+UPDATE products SET price = 100 WHERE id = 1;  -- UPDATE 1
+DELETE FROM products WHERE id = 2;             -- DELETE 1
 ```
 
 ---
 
-### 2.4 Overlay Semantics Overview
+### 2.2 Overlay Semantics Overview
 
 | Branch operation | Exists in Main | Not in Main | Output |
 |-----------|---------|---------|------|
@@ -367,6 +356,8 @@ SELECT * FROM overlay_branch.overlay_main_plus_delta('products')
        AS x(id integer, name text, price integer)
  ORDER BY id;
 ```
+
+### 2.3 DML Reads and Branch-Only Targets
 
 A read is not limited to a bare `SELECT`. Inside a branch, a DML statement's
 **read sources** — the FROM/USING side of `UPDATE ... FROM` / `DELETE ... USING`
@@ -396,38 +387,24 @@ DELETE FROM products USING price_ref WHERE products.id = price_ref.pid;
 -- DELETE 1 ; products id=5 is gone from the branch
 ```
 
-**Constraint checks are eager.** A branch-local write validates the target
-table's `NOT NULL` and `CHECK` constraints immediately, exactly like the same
-statement run on Main: an invalid row raises `23502` / `23514` and never lands
-in the branch delta (rather than being stored and only failing at apply time).
-A duplicate against any plain-column, non-partial **`UNIQUE`** index is caught
-the same way — whether the conflicting row lives in the branch delta, in Main,
-or is proposed by an earlier row of the *same command* — and raises `23505`
-before anything is written, so it is never deferred to `apply_branch`. An
-`UPDATE` that leaves a `UNIQUE` column unchanged stays legal: the row being
-rewritten is excluded from its own conflict probe.
-For `INSERT ... ON CONFLICT` the candidate row is checked before the conflict is
-resolved, and a `DO UPDATE` re-checks the merged row, so the behavior matches
-Main even when `DO NOTHING` or `DO UPDATE` would otherwise discard the offending
-value. Where Main reports `23505`, a `DO UPDATE` that would touch the same row
-twice in one command — two rows proposing the same arbiter value, or a
-`DO UPDATE` that moves the arbiter column onto a value a later row also proposes
-— raises `21000` `cardinality_violation` ("cannot affect row a second time")
-instead, and `DO NOTHING` keeps the first row.
+### 2.4 Eager Constraint Checks
 
-A `UNIQUE ... DEFERRABLE INITIALLY DEFERRED` index is the exception: Main checks
-it only at `COMMIT`, so a transaction may legally hold a transient duplicate it
-then resolves. Inside a branch such a write is accepted (the eager `23505` probe
-is skipped for that index); if the transaction never resolves the duplicate, Main's
-real constraint raises `23505` when the branch is applied. A `DEFERRABLE INITIALLY
-IMMEDIATE` or plain `NOT DEFERRABLE` index is checked at end of statement and
-stays eager, exactly as described above.
+A branch-local write validates the target table's `NOT NULL` and `CHECK`
+constraints immediately, exactly like Main: an invalid row raises `23502` /
+`23514` and never lands in the delta (instead of being stored and only failing
+at apply time).
 
 ```sql
 SELECT use_branch('agent_workspace');
 UPDATE products SET price = NULL WHERE id = 1;
--- ERROR: 23502: null value in column "price" of relation "products" violates not-null constraint
+-- ERROR: 23502: null value in column "price" ... violates not-null constraint
 ```
+
+Every plain-column, non-partial **`UNIQUE`** index is checked eagerly too: a
+candidate that duplicates a row in the delta, in Main, or proposed earlier in the
+*same command* raises `23505` before anything is written, so it is never deferred
+to `apply_branch`. An `UPDATE` that leaves a `UNIQUE` column unchanged stays legal
+— the rewritten row is excluded from its own probe.
 
 ```sql
 -- (the UNIQUE index must exist in Main before entering the branch)
@@ -438,6 +415,19 @@ SELECT use_branch('agent_workspace');
 INSERT INTO products_sku VALUES (2, 'A', 20);   -- sku conflicts with the Main row id=1
 -- ERROR: 23505: duplicate key value violates unique constraint "products_sku_sku_key"
 ```
+
+For `INSERT ... ON CONFLICT`, the candidate row is checked before the conflict is
+resolved and a `DO UPDATE` re-checks the merged row, so the result matches Main
+even when `DO NOTHING` / `DO UPDATE` would otherwise drop the offending value.
+Where Main reports `23505`, a `DO UPDATE` that touches the same row twice in one
+command raises `21000` `cardinality_violation` instead, and `DO NOTHING` keeps the
+first row.
+
+A `UNIQUE ... DEFERRABLE INITIALLY DEFERRED` index is the exception: Main checks
+it only at `COMMIT`, so a branch accepts the transient duplicate (the eager probe
+is skipped for that index). If the transaction never resolves it, Main's real
+constraint raises `23505` at `apply_branch`. A `DEFERRABLE INITIALLY IMMEDIATE`
+or plain `NOT DEFERRABLE` index stays eager.
 
 ### 2.5 Complete Overlay Example
 
