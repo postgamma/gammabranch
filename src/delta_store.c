@@ -4065,12 +4065,23 @@ overlay_typed_pk_cmp(const TypedKey *a, int a_n,
 	return 0;
 }
 
+/*
+ * overlay_typed_pk_free
+ *
+ *	Release a TypedKey array and its per-column by-reference datum
+ *	payloads.  NOTE: whenever pk != NULL the array itself is ALWAYS
+ *	pfree'd, even when n_pk == 0.  Callers pass n_pk == 0 to mean "the
+ *	array was allocated but no column payload was filled in yet" (the
+ *	builders' early error exits and ob_typed_claim_build's NULLS
+ *	DISTINCT bail-out); they rely on this helper to also free the
+ *	array, so a bare `n_pk <= 0 -> return` would leak it.
+ */
 void
 overlay_typed_pk_free(TypedKey *pk, int n_pk)
 {
 	int			i;
 
-	if (pk == NULL || n_pk <= 0)
+	if (pk == NULL)
 		return;
 	for (i = 0; i < n_pk; i++)
 	{
