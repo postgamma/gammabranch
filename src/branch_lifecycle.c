@@ -665,6 +665,13 @@ typedef struct ObApplyRelInfo
 	char	   *upd_colnames_parens;
 	Oid			bytea_out_func;		/* bytea output function for tuple_data */
 	bool		bytea_out_varlena;
+	/* True when the relation declares a user column literally named "_base".
+	 * That column serialises under the very same top-level JSON key as the
+	 * R15/R18 base-image codec, so for such a relation the "_base" key can
+	 * never denote a base image and the whole secondary guard is skipped
+	 * (see apply_check_base_image_match).  Memoised here because the probe
+	 * runs once per replayed UPDATE/DELETE delta. */
+	bool		has_base_column;
 } ObApplyRelInfo;
 
 static ObApplyRelInfo *ob_apply_rel_info_build(Relation rel);
@@ -3226,6 +3233,11 @@ ob_apply_rel_info_build(Relation rel)
 
 		if (att->attisdropped)
 			continue;
+		/* Reserve the base-image key: a user column named "_base" occupies
+		 * the same JSON key the R15/R18 codec writes, so it disables the
+		 * secondary guard for this relation (see ObApplyRelInfo). */
+		if (strcmp(NameStr(att->attname), "_base") == 0)
+			ri->has_base_column = true;
 		if (!first)
 		{
 			appendStringInfoChar(&colnames, ',');
@@ -3447,6 +3459,17 @@ ob_fetch_main_version(ObApplyRelInfo *ri, const char *where_clause,
  * booleans (has_base, main_absent, differs).  When the canonicalised base
  * and MAIN representations differ we raise a conflict and abort the whole
  * branch apply.
+ *
+ * Reserved-key collision: the base image shares the top-level JSON key
+ * namespace with the user columns (both go through
+ * ob_serialize_tuple_body).  A relation that declares a column literally
+ * named "_base" therefore stores its data under the same key, and the
+ * naive probe would misread it as a base image -- a scalar value aborts the
+ * compare with "cannot call jsonb_each on a non-object", a jsonb object
+ * value raises a spurious R15/R18 conflict.  We detect that column at
+ * ObApplyRelInfo build time (has_base_column) and skip the guard for such a
+ * relation; the compare additionally demands a JSON object value as
+ * belt-and-braces.
  * ================================================================ */
 
 /*
@@ -3497,6 +3520,12 @@ apply_check_base_image_match(ObApplyRelInfo *ri, DeltaTuple *dt,
 	if (dt->tuple_data == NULL)
 		return;
 
+	/* A relation naming a user column "_base" stores that column under the
+	 * same JSON key the base-image codec uses, so here the key is user data,
+	 * never a base image.  Skip the guard (see the function comment). */
+	if (ri->has_base_column)
+		return;
+
 	/* Fast path: nothing to compare when the payload has no base image. */
 	if (!ob_delta_has_base_key(dt->tuple_data))
 		return;
@@ -3505,18 +3534,22 @@ apply_check_base_image_match(ObApplyRelInfo *ri, DeltaTuple *dt,
 									  PointerGetDatum(dt->tuple_data));
 	ql = quote_literal_cstr(bytea_lit ? bytea_lit : "");
 
-	/* One statement yields: has_base, main_absent, differs. */
+	/* One statement yields: has_base, main_absent, differs.  A base image is
+	 * always a JSON object; guard on jsonb_typeof so a stray scalar under the
+	 * reserved key can never abort the whole apply with "cannot call
+	 * jsonb_each on a non-object". */
 	initStringInfo(&sql);
 	appendStringInfo(&sql,
-					 "SELECT d.j ? '_base', "
+					 "SELECT jsonb_typeof(d.j -> '_base') = 'object', "
 					 "       m.main_norm IS NULL, "
-					 "       CASE WHEN d.j ? '_base' "
+					 "       CASE WHEN jsonb_typeof(d.j -> '_base') = 'object' "
 					 "            THEN COALESCE(b.base_norm, '{}'::jsonb) "
 					 "                 <> COALESCE(m.main_norm, '{}'::jsonb) "
 					 "            ELSE false END "
 					 "  FROM (SELECT convert_from(decode(substring(%1$s from 3), 'hex'), 'UTF8')::jsonb AS j) d "
 					 "  LEFT JOIN LATERAL (SELECT jsonb_object_agg(key, value ORDER BY key) AS base_norm "
-					 "                       FROM jsonb_each(COALESCE(d.j -> '_base', '{}'::jsonb))) b ON true "
+					 "                       FROM jsonb_each(CASE WHEN jsonb_typeof(d.j -> '_base') = 'object' "
+					 "                                            THEN d.j -> '_base' ELSE '{}'::jsonb END)) b ON true "
 					 "  LEFT JOIN LATERAL (SELECT jsonb_object_agg(key, value ORDER BY key) AS main_norm "
 					 "                       FROM jsonb_each(COALESCE((SELECT to_jsonb(r) "
 					 "                                                  - 'ctid' - 'xmin' - 'cmin' "
@@ -4320,7 +4353,13 @@ ob_apply_batch_can_use(ObApplyRelInfo *ri, List *deltas)
 	/* Both PK and keyless relations batch: the join key differs (JSON PK vs
 	 * ctid anchor, see ob_batch_identity_join_expr).  The R15/R18 base-image
 	 * compare stays row-scoped: one delta carrying a "_base" key sends the
-	 * whole relation down the per-row replay. */
+	 * whole relation down the per-row replay.  A relation with a user column
+	 * named "_base" serialises that column under the same key on every delta,
+	 * which is NOT a base image, so the probe is skipped for it (mirroring
+	 * apply_check_base_image_match) -- otherwise batch replay would be
+	 * disabled for the whole relation. */
+	if (ri->has_base_column)
+		return true;
 	foreach(lc, deltas)
 	{
 		DeltaTuple *dt = (DeltaTuple *) lfirst(lc);

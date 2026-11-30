@@ -12,6 +12,9 @@
  *   SECTION R-VERSION — §S14/S17 R15 + R18 HOT+rewrite apply conflict detection:
  *     CONFLICT-1 (R15 HOT) fillfactor=50 → ctid/xmin prereq PASS/INFO → apply 55000;
  *     CONFLICT-2 (R18 rewrite) xmin/ctid changed → token mismatch captured; MAIN race preserved
+ *   SECTION RESERVED_KEY — a user column literally named "_base" must NOT be
+ *     mistaken for the R15/R18 base image (scalar -> no jsonb_each abort;
+ *     jsonb object -> no spurious conflict); UPDATE+DELETE apply stays clean
  *
  * The apply-path sections AP1 (per-row replay) and AP2 (set-based batch apply) were
  * split into the sibling file overlay_branch_mvcc_apply.sql.
@@ -806,5 +809,96 @@ SELECT 'PASS:R15_R18_R_VERSION_SECTION_OK' AS r_version_section_ok;
        r_version_section_ok        
 -----------------------------------
  PASS:R15_R18_R_VERSION_SECTION_OK
+(1 row)
+
+-- =====================================================================
+-- =====   Section RESERVED_KEY (base-image key vs user column) ========
+-- =====================================================================
+-- The R15/R18 secondary guard stores MAIN's pre-image under the top-level
+-- JSON key "_base", which shares the key namespace with the user columns
+-- (ob_serialize_tuple_body writes every column by name).  A relation that
+-- declares a column literally named "_base" therefore stored its own data
+-- under the very same key: a scalar value aborted apply with "cannot call
+-- jsonb_each on a non-object", a jsonb object value produced a spurious
+-- R15/R18 conflict.  apply now recognises the column and skips the guard.
+-- =====================================================================
+-- scalar (text) "_base" column across UPDATE + DELETE
+CREATE TABLE public.rk_t (
+  id      INT4 PRIMARY KEY,
+  "_base" TEXT
+);
+INSERT INTO public.rk_t VALUES (1, 'orig-1'), (2, 'orig-2');
+SELECT create_branch('br_rk_scalar') AS id_br_rk_scalar;
+ id_br_rk_scalar 
+-----------------
+              20
+(1 row)
+
+SELECT use_branch('br_rk_scalar');
+ use_branch 
+------------
+ 
+(1 row)
+
+UPDATE public.rk_t SET "_base" = 'branch-1' WHERE id = 1;
+DELETE FROM public.rk_t WHERE id = 2;
+SELECT apply_branch('br_rk_scalar');
+ apply_branch 
+--------------
+ 
+(1 row)
+
+RESET overlay_branch.current;
+SELECT CASE WHEN (SELECT count(*) FROM public.rk_t) = 1
+             AND (SELECT "_base" FROM public.rk_t WHERE id = 1) = 'branch-1'
+            THEN 'PASS:RESERVED_KEY_SCALAR_APPLY_OK'
+            ELSE 'FAIL:RESERVED_KEY_SCALAR_APPLY'
+       END AS rk_scalar_ok;
+           rk_scalar_ok            
+-----------------------------------
+ PASS:RESERVED_KEY_SCALAR_APPLY_OK
+(1 row)
+
+-- jsonb object "_base" column: the residual collision case
+CREATE TABLE public.rk_j (
+  id      INT4 PRIMARY KEY,
+  "_base" JSONB
+);
+INSERT INTO public.rk_j VALUES (1, '{"k":1}'::jsonb);
+SELECT create_branch('br_rk_jsonb') AS id_br_rk_jsonb;
+ id_br_rk_jsonb 
+----------------
+             21
+(1 row)
+
+SELECT use_branch('br_rk_jsonb');
+ use_branch 
+------------
+ 
+(1 row)
+
+UPDATE public.rk_j SET "_base" = '{"k":2}'::jsonb WHERE id = 1;
+SELECT apply_branch('br_rk_jsonb');
+ apply_branch 
+--------------
+ 
+(1 row)
+
+RESET overlay_branch.current;
+SELECT CASE WHEN (SELECT "_base" FROM public.rk_j WHERE id = 1) = '{"k":2}'::jsonb
+            THEN 'PASS:RESERVED_KEY_JSONB_OBJECT_APPLY_OK'
+            ELSE 'FAIL:RESERVED_KEY_JSONB_OBJECT_APPLY'
+       END AS rk_jsonb_ok;
+               rk_jsonb_ok               
+-----------------------------------------
+ PASS:RESERVED_KEY_JSONB_OBJECT_APPLY_OK
+(1 row)
+
+DROP TABLE public.rk_t;
+DROP TABLE public.rk_j;
+SELECT 'PASS:RESERVED_KEY_SECTION_OK' AS reserved_key_section_ok;
+   reserved_key_section_ok    
+------------------------------
+ PASS:RESERVED_KEY_SECTION_OK
 (1 row)
 

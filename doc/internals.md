@@ -129,7 +129,11 @@ MAIN row is fetched by `_base_ctid` and its `xmin` must equal the recorded
 codec (`overlay_base_ver_*`) is shared by the write path, apply and the read
 path. **HOT secondary check**: since a HOT update leaves `ctid`/`xmin` unchanged
 while rewriting data columns, the `_base` image in the delta is compared against
-the current MAIN row, normalized by key.
+the current MAIN row, normalized by key. The `_base` image shares the top-level
+JSON key namespace with the user columns, so a relation that declares a column
+literally named `_base` is detected at apply-info build time and the whole
+secondary check is skipped for it (its `_base` key is ordinary user data, not a
+base image).
 
 **Pure-delta rules** (`old_version IS NULL` = the row never existed in MAIN):
 `op=D` (inserted then deleted inside the branch) is a NOP; `op=I` goes to Pass 3.
