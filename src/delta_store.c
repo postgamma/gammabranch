@@ -2573,16 +2573,15 @@ ob_serialize_tuple_body(Relation rel, TupleTableSlot *slot)
 		first = false;
 
 		{
-			const char *aname = NameStr(att->attname);
-
-			appendStringInfoChar(&jsonbuf, '"');
-			for (const char *p = aname; *p != '\0'; p++)
-			{
-				if (*p == '"' || *p == '\\')
-					appendStringInfoChar(&jsonbuf, '\\');
-				appendStringInfoChar(&jsonbuf, *p);
-			}
-			appendStringInfoChar(&jsonbuf, '"');
+			/* escape_json() is the exact escaper jsonb itself uses, so the
+			 * key round-trips through jsonb_to_record() on the read path.
+			 * The previous hand-rolled loop escaped only '"' / '\\' and
+			 * emitted any other byte verbatim, so a legal quoted column
+			 * name carrying a control character (tab/newline/...) produced an
+			 * unescaped key and the ::jsonb re-parse in
+			 * reconstruct_slot_from_delta() aborted with "Character with
+			 * value 0x0a must be escaped", stranding the branch row. */
+			escape_json(&jsonbuf, NameStr(att->attname));
 			appendStringInfoChar(&jsonbuf, ':');
 		}
 

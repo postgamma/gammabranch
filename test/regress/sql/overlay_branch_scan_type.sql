@@ -25,6 +25,12 @@
  *               comparator must compare EVERY key column (returning on the
  *               first equal column aliases rows sharing a leading PK value,
  *               corrupting overlay reads and defeating the R03 guard).
+ *   Section N — delta payload JSON KEY escaping (BUG regression): the
+ *               serializer wrapped each column NAME with a hand-rolled
+ *               escaper handling only '"' and '\'.  A quoted identifier may
+ *               legally carry a control character (tab/newline), which was
+ *               emitted verbatim -> invalid JSON -> the read path's ::jsonb
+ *               re-parse aborted, stranding the branch row.
  *
  * Sections share session; between F→G→H→I→J if the same bs_user table is reused keep it continuous without DISCARD.
  */
@@ -838,3 +844,69 @@ RESET overlay_branch.current;
 SELECT overlay_branch.discard_branch('bs_comppk2_b');
 RESET client_min_messages;
 DROP TABLE public.bs_comppk2;
+
+/* =========================================================== Section N */
+-- =====================================================================
+-- ===== Section N: delta payload JSON KEY escaping (BUG regression).
+-- =====   ob_serialize_tuple_body() wrapped each column NAME with a
+-- =====   hand-rolled escaper that handled only '"' and '\'.  A quoted
+-- =====   identifier may legally contain a control character (tab,
+-- =====   newline, ...); it was emitted verbatim, so the delta payload was
+-- =====   not valid JSON and the read path's ::jsonb re-parse in
+-- =====   reconstruct_slot_from_delta() aborted with
+-- =====       "Character with value 0x0a must be escaped"
+-- =====   stranding every branch row that touched that table.
+-- =====     N1 a redirected UPDATE on a control-char-named column reads
+-- =====        back correctly through the overlay
+-- =====     N2 the stored delta payload is itself well-formed JSON
+-- =====================================================================
+SET client_min_messages = warning;
+
+-- Build a table whose 2nd column name embeds a newline (0x0a) and a tab
+-- (0x09); both are legal inside a quoted identifier.
+DO $$
+BEGIN
+    EXECUTE 'DROP TABLE IF EXISTS public.bs_ctrlcol';
+    EXECUTE format('CREATE TABLE public.bs_ctrlcol (id int PRIMARY KEY, %I text)',
+                   'a' || chr(10) || 'b' || chr(9) || 'c');
+    EXECUTE format('INSERT INTO public.bs_ctrlcol VALUES (1, %L)', 'main');
+END $$;
+
+SELECT overlay_branch.create_branch('bs_ctrlcol_b');
+SELECT overlay_branch.use_branch('bs_ctrlcol_b');
+
+DO $$
+BEGIN
+    EXECUTE format('UPDATE public.bs_ctrlcol SET %I = %L WHERE id = 1',
+                   'a' || chr(10) || 'b' || chr(9) || 'c', 'changed');
+END $$;
+
+-- N1 the redirected UPDATE reads back through the overlay (delta payload
+--    is reconstructed into the relation-shaped slot)
+SET client_min_messages = notice;
+DO $$
+DECLARE
+    _v text;
+BEGIN
+    EXECUTE format('SELECT %I FROM public.bs_ctrlcol WHERE id = 1',
+                   'a' || chr(10) || 'b' || chr(9) || 'c') INTO _v;
+    IF _v IS DISTINCT FROM 'changed' THEN
+        RAISE EXCEPTION 'FAIL_N1: overlay read got %', COALESCE(_v, 'NULL');
+    END IF;
+    RAISE NOTICE 'PASS:N1_CTRLCOL_OVERLAY_READ';
+END $$;
+SET client_min_messages = warning;
+
+-- N2 the raw stored delta payload must itself parse as JSON
+SELECT CASE WHEN (SELECT convert_from(tuple_data, 'UTF8')::jsonb IS NOT NULL
+                    FROM overlay_branch.pg_branch_delta
+                   WHERE relid = 'public.bs_ctrlcol'::regclass
+                     AND op = 'U')
+            THEN 'PASS:N2_CTRLCOL_DELTA_JSON'
+            ELSE 'FAIL:N2_CTRLCOL_DELTA_JSON' END AS n2;
+
+SELECT overlay_branch.use_branch(NULL);
+RESET overlay_branch.current;
+SELECT overlay_branch.discard_branch('bs_ctrlcol_b');
+RESET client_min_messages;
+DROP TABLE public.bs_ctrlcol;
