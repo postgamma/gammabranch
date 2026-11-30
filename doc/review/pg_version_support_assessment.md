@@ -62,7 +62,7 @@ Note: the `plan->resultRelations` uses in `src/write_redirect.c` are fields of
 
 ## Real cost (beyond compilation)
 
-1. **Baseline regeneration.** The L3 (21 files) and L1 (15 specs) baselines were
+1. **Baseline regeneration.** The L3 (32 files) and L1 (16 specs) baselines were
    generated under PG 17. Major releases commonly shift: error-message wording,
    planner cost/plan text, NOTICE wording, and CustomScan EXPLAIN node naming.
    Planner-cost-style tests are especially sensitive. Each version needs its own

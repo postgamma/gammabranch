@@ -40,7 +40,7 @@
   - [6.1 Pure Delta Scenario: INSERT Then UPDATE/DELETE in a Branch](#61-pure-delta-scenario-insert-then-updatedelete-in-a-branch)
   - [6.2 RETURNING Clause](#62-returning-clause)
   - [6.3 Applying Guard + Kickout Invalidation & New Helpers](#63-applying-guard--kickout-invalidation--new-helpers)
-  - [6.4 list_branches() Identity and drift guard Fields](#64-list_branches-identity-and-drift-guard-fields)
+  - [6.4 list_branches() Identity and Recovery Fields](#64-list_branches-identity-and-recovery-fields)
   - [6.5 get_branch_identity() — Identity and Recovery Binding](#65-get_branch_identity--identity-and-recovery-binding)
   - [6.6 Isolation Level: READ COMMITTED Required](#66-isolation-level-read-committed-required)
   - [6.7 DDL RESTRICTED Inside an Active Branch](#67-ddl-restricted-inside-an-active-branch)
@@ -244,8 +244,6 @@ schema_hash                           | \x2d6f...
 creation_snapshot_xmin                | 789
 tablespace_list                       | 'pg_default:1663,my_tblspc:16789'
 col_signature                         | \x8a3b...
-registry_user_tables                  | 12
-registry_schema_current_match         | t
 \x
 ```
 
@@ -264,8 +262,6 @@ Overview of the 11 columns:
 | `creation_snapshot_xmin` | xid | MAIN transaction snapshot xmin at creation time |
 | `tablespace_list` | text | CSV of managed-table tablespaces `name:oid` |
 | `col_signature` | bytea | Column signature; the authoritative basis for drift detection |
-| `registry_user_tables` | bigint | Number of managed tables in MAIN at creation time |
-| `registry_schema_current_match` | bool | Whether MAIN's current schema matches that at creation time (no drift) |
 
 ### 1.5 discard_branch() — Discard a Branch
 
@@ -1145,18 +1141,17 @@ BEGIN
 END $$;
 ```
 
-### 6.4 list_branches() Identity and drift guard Fields
+### 6.4 list_branches() Identity and Recovery Fields
 
-`list_branches()` returns the lifecycle + recovery identity + MAIN schema drift self-check in a single call:
+`list_branches()` returns the lifecycle counters plus the recovery identity of each branch (schema fingerprint, creation snapshot, tablespaces, column signature) in a single call:
 
 ```sql
 SELECT branch_id, branch_name, state,
-       schema_hash, creation_snapshot_xmin, tablespace_list, col_signature,
-       registry_user_tables, registry_schema_current_match
+       schema_hash, creation_snapshot_xmin, tablespace_list, col_signature
   FROM list_branches() WHERE branch_name = 'agent_workspace';
 ```
 
-If `registry_schema_current_match = false`, it means the MAIN schema has drifted (someone changed the structure of managed tables in Main), and apply may produce incorrect results. **Recommended process**: first discard the branch, create it again, then redo the modifications; do not force apply.
+The MAIN-schema drift self-check (`registry_user_tables`, `registry_schema_current_match`) is **not** part of `list_branches()`; use `get_branch_identity()` (§6.5) for it.
 
 ### 6.5 get_branch_identity() — Identity and Recovery Binding
 
@@ -1176,7 +1171,7 @@ A read-only helper used to self-check drift before apply:
 SELECT * FROM public.get_branch_identity('agent_workspace');
 ```
 
-If `registry_schema_current_match = false`, drift exists and apply is not possible; it must be handled manually.
+If `registry_schema_current_match = false`, the MAIN schema has drifted (someone changed the structure of managed tables in Main), drift exists, apply is not possible, and it must be handled manually. **Recommended process**: discard the branch, create it again, then redo the modifications; do not force apply.
 
 ### 6.6 Isolation Level: READ COMMITTED Required
 

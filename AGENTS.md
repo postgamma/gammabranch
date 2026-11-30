@@ -35,10 +35,10 @@ at the bottom. Never (re)create `--0.1--0.x.sql`.
 
 | Callable | Signature | Notes |
 |---|---|---|
-| `create_branch` | `create_branch(branch_name text) RETURNS integer` | **single argument only** — pre-create user tables in MAIN first. |
-| `use_branch` | `use_branch(branch_name text)` / `use_branch(branch_name text, isolation_mode text DEFAULT 'read committed')` | `isolation_mode` ∈ `'read committed'` / `'snapshot'`; pass `NULL` to exit branch mode. |
-| `apply_branch` | `apply_branch(branch_name text) RETURNS void` | CAS `active→applying`, then 3-pass merge. |
-| `discard_branch` | `discard_branch(branch_name text) RETURNS void` | CAS `active→discarding`, then bulk-delete the delta. |
+| `create_branch` | `create_branch(branch_name name) RETURNS integer` | **single argument only** — pre-create user tables in MAIN first. |
+| `use_branch` | `use_branch(branch_name name)` / `use_branch(branch_name name, mode text)` | `mode` ∈ `'live'` / `'snapshot'` (the two-argument form has **no** SQL `DEFAULT`); pass `NULL`/empty as the branch name to exit branch mode. |
+| `apply_branch` | `apply_branch(branch_name name) RETURNS void` | CAS `active→applying`, then 3-pass merge. |
+| `discard_branch` | `discard_branch(branch_name name) RETURNS void` | CAS `active→discarding`, then bulk-delete the delta. |
 | `overlay_main_plus_delta` | `overlay_main_plus_delta(tbl regclass) RETURNS SETOF record` | Live latest-wins overlay view; used by tests. |
 | `is_active` / `force_invalidation_check` | notify/throttle layer | See `doc/internals.md` §3. |
 

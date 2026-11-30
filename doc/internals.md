@@ -1004,8 +1004,10 @@ the delta untouched, so the user can retry.
 
 **API compatibility.** `use_branch` ships the original one-argument form (still
 resolves for a legacy `unknown` literal) and the extended
-`use_branch(name text, isolation_mode text DEFAULT 'read committed')`;
-`isolation_mode` ∈ `{'read committed', 'snapshot'}`, and `NULL` exits branch mode.
+`use_branch(branch_name name, mode text)`;
+`mode` ∈ `{'live', 'snapshot'}` (the two-argument form has no SQL `DEFAULT`, so
+the one-argument call resolves uniquely), and a `NULL`/empty branch name exits
+branch mode.
 
 ---
 

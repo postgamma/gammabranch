@@ -99,8 +99,8 @@ gammabranch/
 ├── include/          # C headers
 ├── src/              # C sources (6 files)
 ├── test/
-│   ├── regress/      # L3 pg_regress (21 suites)
-│   ├── isolation/    # L1 pg_isolation_regress (15 specs)
+│   ├── regress/      # L3 pg_regress (32 suites)
+│   ├── isolation/    # L1 pg_isolation_regress (16 specs)
 │   └── bench/        # L2 pgbench stress harness
 ├── doc/              # Design and example documents
 ├── overlay_branch--0.1.sql
