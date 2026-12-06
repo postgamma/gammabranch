@@ -418,10 +418,13 @@ INSERT INTO public.r_ctx_t VALUES (102, 'red',   888.8);
 -- replans with planner hook active → BranchScan injected → overlay
 -- correct view returned.)
 -- Expected green ≤60: MAIN 20 green minus pk=1 (DEL) minus pk=4 (UPD→red) = 18 greens.
-CREATE TABLE _r_ctx_br_60_green AS
+-- NOTE: capture into a TEMP table — a persistent CREATE TABLE AS inside an
+-- active branch is blocked by the §A7 gate (it would materialise branch-private
+-- overlay rows into a MAIN relation, leaking them past discard_branch).
+CREATE TEMP TABLE _r_ctx_br_60_green AS
 EXECUTE r_ctx_q_green(60);
 -- Expected red ≤60: MAIN 20 (pk_id mod3==0) + pk4→red transfer + pure 102 filtered out = 21.
-CREATE TABLE _r_ctx_br_60_red AS
+CREATE TEMP TABLE _r_ctx_br_60_red AS
 EXECUTE r_ctx_q_red(60);
 SELECT CASE WHEN (count = 18) AND (max = 58)
             THEN 'PASS:R07_PREPARED_REPLAN_BRANCH_GREEN_COUNT_18'
@@ -445,7 +448,7 @@ SELECT CASE WHEN (count = 21) AND (max = 60)
 
 -- Also confirm EXECUTE with new pure INSERT pk_id 101 and 102 ≥60 visible:
 --  q_green(110): green 18 (≤60) + pure green 101 = 19 greens, max=101.
-CREATE TABLE _r_ctx_br_80_green AS EXECUTE r_ctx_q_green(110);
+CREATE TEMP TABLE _r_ctx_br_80_green AS EXECUTE r_ctx_q_green(110);
 SELECT CASE WHEN (count = 19) AND (max = 101)
             THEN 'PASS:R07_PREPARED_REPLAN_BRANCH_GREEN_101_INCLUDED'
             ELSE 'FAIL:R07_br_101 cnt=' || count || ' max=' || COALESCE(max::text,'NULL')
@@ -457,7 +460,7 @@ SELECT CASE WHEN (count = 19) AND (max = 101)
 (1 row)
 
 -- Double-check red pure 102: q_red(110) should include pk_id=102 → count=22 (21+1 pure 102), max=102.
-CREATE TABLE _r_ctx_br_110_red AS EXECUTE r_ctx_q_red(110);
+CREATE TEMP TABLE _r_ctx_br_110_red AS EXECUTE r_ctx_q_red(110);
 SELECT CASE WHEN (count = 22) AND (max = 102)
             THEN 'PASS:R07_PREPARED_REPLAN_BRANCH_RED_102_INCLUDED'
             ELSE 'FAIL:R07_br_red102 cnt=' || count || ' max=' || COALESCE(max::text,'NULL')
@@ -545,7 +548,7 @@ SELECT CASE WHEN count(*) = 64 THEN 'PASS:S07_HASH_MERGE_CORRECT_COUNT_64'
 -- exactly the same counts as the in-branch overlay snapshot).  We therefore
 -- read the overlay counts into temp tables first, apply, then compare to
 -- post-apply MAIN counts via SQL equality assertions (no hardcoded numbers).
-CREATE TABLE _r_ctx_overlay_counts AS
+CREATE TEMP TABLE _r_ctx_overlay_counts AS
   SELECT colour, count(*) AS n FROM public.r_ctx_t GROUP BY colour;
 -- Final apply: MAIN post-apply counts match overlay snapshot
 SELECT use_branch(NULL);

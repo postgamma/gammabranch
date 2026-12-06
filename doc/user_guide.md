@@ -893,6 +893,8 @@ Alternative: use top-level DML with `RETURNING` directly (see §6.2).
 | Row-Level Security (`USING` and `WITH CHECK`) | ✅ Supported — the `USING` visibility filter is injected by the planner and covers branch reads / DML targets; the `WITH CHECK` new-row policy is replayed on the redirected post-image, so a policy-violating INSERT/UPDATE/UPSERT is rejected in a branch exactly as in Main |
 | TEMP table operations inside a branch | ✅ Supported (whitelisted) |
 | CREATE TABLE / ALTER / DROP / CREATE INDEX / DROP TRIGGER | ❌ 0A000 (execute back in Main) |
+| CREATE TABLE AS / SELECT INTO / CREATE MATERIALIZED VIEW | ❌ 0A000 — the query reads the branch OVERLAY, so the new Main relation would capture branch-private rows (a leak that survives `discard_branch`) |
+| CREATE VIEW / CREATE FOREIGN TABLE / CREATE TRIGGER | ❌ 0A000 — leaves a persistent Main object of a relkind/category the branch model forbids, poisoning the next `create_branch`. Session-private TEMP targets stay allowed |
 | Partitioned table | ❌ Rejected |
 | FK cascade write | ❌ Rejected |
 | COPY FROM / MERGE / Data-Modifying CTE | ❌ Rejected |
@@ -1268,14 +1270,23 @@ Protected DDL actions (all 0A000):
 | Type | Behavior |
 |------|------|
 | CREATE TABLE / UNLOGGED TABLE | Intercepted (**except for TEMP tables**) |
+| CREATE TABLE AS / SELECT INTO / CREATE MATERIALIZED VIEW | Intercepted — the query runs against the branch overlay, so the new Main relation would swallow branch-private rows |
+| CREATE VIEW / CREATE FOREIGN TABLE / CREATE TRIGGER | Intercepted — leaves an unsupported relkind/category in Main |
 | ALTER TABLE / ADD/DROP COLUMN / ALTER TYPE / SET SCHEMA | All intercepted |
 | DROP TABLE / DROP INDEX / TRUNCATE | All intercepted |
 | CREATE INDEX / DROP INDEX / REINDEX / CLUSTER | All intercepted |
 | ALTER TYPE / CREATE TYPE / DROP TYPE | All intercepted |
+| ALTER DOMAIN / CREATE DOMAIN / DROP DOMAIN | All intercepted |
 | ALTER TABLE ADD/DROP/ENABLE/DISABLE TRIGGER | All intercepted |
 | CREATE/ALTER/DROP SEQUENCE | All intercepted |
+| CREATE/ALTER/DROP STATISTICS | All intercepted |
+| CREATE/ALTER/DROP COLLATION | All intercepted |
+| DROP OWNED BY / REASSIGN OWNED BY | All intercepted — role-scoped, so they cannot be target-classified |
+| DROP SCHEMA | Intercepted — a schema is a namespace, not a relation; CASCADE drops managed Main tables |
 
-> **TEMP table whitelist**: `CREATE TEMP TABLE` / `CREATE TEMPORARY TABLE` are not restricted (session-private, not written to Main).
+> **TEMP table whitelist**: `CREATE TEMP TABLE` / `CREATE TEMPORARY TABLE` (including the `AS <query>` form) and `CREATE TEMP SEQUENCE` are not restricted (session-private, not written to Main).
+
+> **Code-object DDL is not restricted**: `CREATE`/`DROP` of `FUNCTION`, `PROCEDURE`, `ROUTINE`, `AGGREGATE`, `OPERATOR`, `CAST`, `TRANSFORM`, `CONVERSION` and `TEXT SEARCH` objects are let through — none of them touches a managed table's schema, so they cannot drift Main out of band.
 
 Recommended workflow:
 

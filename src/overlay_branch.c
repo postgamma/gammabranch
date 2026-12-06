@@ -1429,6 +1429,70 @@ ob_utility_targets_out_of_scope(Node *parsetree)
 			return ob_rangevar_out_of_scope(((ClusterStmt *) parsetree)->relation);
 		case T_RenameStmt:
 			return ob_rangevar_out_of_scope(((RenameStmt *) parsetree)->relation);
+		case T_CreateTableAsStmt:
+			{
+				/* CREATE TABLE AS / SELECT INTO / CREATE MATERIALIZED VIEW:
+				 * the target relation is the new INTO-clause relation. */
+				CreateTableAsStmt *c = (CreateTableAsStmt *) parsetree;
+
+				if (c->into == NULL || c->into->rel == NULL)
+					return false;
+				return ob_rangevar_out_of_scope(c->into->rel);
+			}
+		case T_ViewStmt:
+			return ob_rangevar_out_of_scope(((ViewStmt *) parsetree)->view);
+		case T_CreateTrigStmt:
+			return ob_rangevar_out_of_scope(((CreateTrigStmt *) parsetree)->relation);
+		case T_CreateForeignTableStmt:
+			return ob_rangevar_out_of_scope(((CreateForeignTableStmt *) parsetree)->base.relation);
+		case T_CompositeTypeStmt:
+			return ob_rangevar_out_of_scope(((CompositeTypeStmt *) parsetree)->typevar);
+		case T_CreateEnumStmt:
+			return ob_rangevar_out_of_scope(makeRangeVarFromNameList(((CreateEnumStmt *) parsetree)->typeName));
+		case T_CreateRangeStmt:
+			return ob_rangevar_out_of_scope(makeRangeVarFromNameList(((CreateRangeStmt *) parsetree)->typeName));
+		case T_AlterEnumStmt:
+			return ob_rangevar_out_of_scope(makeRangeVarFromNameList(((AlterEnumStmt *) parsetree)->typeName));
+		case T_DefineStmt:
+			{
+				/* CREATE TYPE (shell / base) and CREATE COLLATION are both
+				 * persistent schema objects sharing T_DefineStmt with CREATE
+				 * OPERATOR / AGGREGATE / TEXT SEARCH; classify only the
+				 * OBJECT_TYPE and OBJECT_COLLATION kinds.  The code-object
+				 * kinds are not out of scope, so the gate's T_DefineStmt case
+				 * still gets to decide (and lets them pass). */
+				DefineStmt *d = (DefineStmt *) parsetree;
+
+				if (d->kind != OBJECT_TYPE && d->kind != OBJECT_COLLATION)
+					return false;
+				return ob_rangevar_out_of_scope(makeRangeVarFromNameList(d->defnames));
+			}
+		case T_AlterCollationStmt:
+			return ob_rangevar_out_of_scope(makeRangeVarFromNameList(((AlterCollationStmt *) parsetree)->collname));
+		case T_CreateDomainStmt:
+			return ob_rangevar_out_of_scope(makeRangeVarFromNameList(((CreateDomainStmt *) parsetree)->domainname));
+		case T_AlterDomainStmt:
+			return ob_rangevar_out_of_scope(makeRangeVarFromNameList(((AlterDomainStmt *) parsetree)->typeName));
+		case T_CreateSeqStmt:
+			return ob_rangevar_out_of_scope(((CreateSeqStmt *) parsetree)->sequence);
+		case T_AlterSeqStmt:
+			return ob_rangevar_out_of_scope(((AlterSeqStmt *) parsetree)->sequence);
+		case T_CreateStatsStmt:
+			{
+				/* CREATE STATISTICS ... FROM rel [, ...]: out of scope only
+				 * when EVERY referenced relation is out of scope. */
+				CreateStatsStmt *s = (CreateStatsStmt *) parsetree;
+				ListCell   *lc;
+
+				if (s->relations == NIL)
+					return false;
+				foreach(lc, s->relations)
+				{
+					if (!ob_rangevar_out_of_scope((RangeVar *) lfirst(lc)))
+						return false;
+				}
+				return true;
+			}
 		case T_TruncateStmt:
 			{
 				TruncateStmt *t = (TruncateStmt *) parsetree;
@@ -1470,6 +1534,29 @@ ob_utility_targets_out_of_scope(Node *parsetree)
 				{
 					Node	   *n = (Node *) lfirst(lc);
 
+					/* DROP SCHEMA names a namespace, not a relation, so a
+					 * RangeVar probe would resolve nothing and report the
+					 * target as "in scope"; classify the schema name directly
+					 * (§1.8).  Its objects are bare String nodes. */
+					if (d->removeType == OBJECT_SCHEMA)
+					{
+						if (!IsA(n, String) || !ob_schema_out_of_scope(strVal(n)))
+							return false;
+						continue;
+					}
+					/* DROP CAST packs its target as a List of two TypeName
+					 * nodes and DROP TRANSFORM as a TypeName plus a language
+					 * String — neither is the name-list (List of String) the
+					 * probe below assumes, so handing that element to
+					 * makeRangeVarFromNameList() read a TypeName through
+					 * strVal() and tripped its assertion (measured live: the
+					 * backend aborted).  Both name code objects (pg_cast /
+					 * pg_transform) that never carry a managed relation, so
+					 * they are not an out-of-scope target; the gate leaves
+					 * them allowed like the other code-object classes. */
+					if (d->removeType == OBJECT_CAST ||
+						d->removeType == OBJECT_TRANSFORM)
+						return false;
 					if (!IsA(n, List) ||
 						!ob_rangevar_out_of_scope(makeRangeVarFromNameList((List *) n)))
 						return false;
@@ -1520,39 +1607,80 @@ overlay_guard_ddl_ok_for_branch(Node *parsetree, char **operation,
 				ListCell *lc;
 				foreach(lc, d->objects)
 				{
-					Node *n = (Node *) lfirst(lc);
-					if (IsA(n, List))
+					Node	   *n = (Node *) lfirst(lc);
+					List	   *names = NULL;
+					RangeVar   *rv;
+					Oid			rid;
+					char	   *rn = NULL;
+
+					/* DROP SCHEMA removes the namespace itself (pg_namespace)
+					 * and, with CASCADE, every object inside it — including
+					 * managed MAIN tables.  It is a name-list class whose
+					 * objects are bare String nodes (not name-lists), so it
+					 * never reaches the rel lookup below; reject an in-scope
+					 * schema here (an out-of-scope schema already returned
+					 * true from ob_utility_targets_out_of_scope). */
+					if (d->removeType == OBJECT_SCHEMA)
 					{
-						List     *names = (List *) n;
-						RangeVar *rv = makeRangeVarFromNameList(names);
-						Oid       rid;
-						char     *rn = NULL;
-						rid = RangeVarGetRelid(rv, AccessShareLock, true);
-						if (OidIsValid(rid) && ob_relid_is_user_table(rid, NULL, &rn))
-						{
-							if (objname) *objname = rn;
-							if (reason) *reason = psprintf("DROP of MAIN user objects during an active branch "
-														  "breaks MAIN/delta relid-based joins on apply; registry "
-														  "fingerprint for this relid will no longer match on next "
-														  "enter (§A7 DDL RESTRICTED 0A000 — schema-drift guard)");
+						if (reason) *reason = psprintf("DROP SCHEMA inside an active branch drops a MAIN "
+													  "namespace and, with CASCADE, cascades into every "
+													  "object it contains; measured live, it dropped a "
+													  "managed table out from under the running branch "
+													  "(§A7 DDL RESTRICTED 0A000 — schema-drift guard)");
+						if (objname && IsA(n, String)) *objname = pstrdup(strVal(n));
+						return false;
+					}
+
+					/* DROP CAST / DROP TRANSFORM pack their targets as a
+					 * List of TypeName (CAST) or a TypeName plus a language
+					 * String (TRANSFORM), not a name-list, so the rel lookup
+					 * below must not treat them as one — doing so read a
+					 * TypeName through strVal() and aborted the backend.
+					 * They are code objects (pg_cast / pg_transform) that
+					 * never name a managed relation; skip them and let the
+					 * class switch's default keep them allowed like the
+					 * other code-object classes. */
+					if (d->removeType == OBJECT_CAST ||
+						d->removeType == OBJECT_TRANSFORM)
+						continue;
+
+					/* A DROP list holds a name-list (List of String) for most
+					 * object classes, but a TypeName for DROP TYPE / DROP
+					 * DOMAIN.  Normalise both to a name list. */
+					if (IsA(n, List))
+						names = (List *) n;
+					else if (IsA(n, TypeName))
+						names = ((TypeName *) n)->names;
+					else
+						continue;
+					rv = makeRangeVarFromNameList(names);
+					rid = RangeVarGetRelid(rv, AccessShareLock, true);
+					if (OidIsValid(rid) && ob_relid_is_user_table(rid, NULL, &rn))
+					{
+						if (objname) *objname = rn;
+						if (reason) *reason = psprintf("DROP of MAIN user objects during an active branch "
+													  "breaks MAIN/delta relid-based joins on apply; registry "
+													  "fingerprint for this relid will no longer match on next "
+													  "enter (§A7 DDL RESTRICTED 0A000 — schema-drift guard)");
+						return false;
+					}
+					switch (d->removeType)
+					{
+						case OBJECT_TABLE: case OBJECT_VIEW: case OBJECT_MATVIEW:
+						case OBJECT_SEQUENCE: case OBJECT_FOREIGN_TABLE: case OBJECT_COLUMN:
+						case OBJECT_POLICY: case OBJECT_TRIGGER: case OBJECT_RULE:
+						case OBJECT_TABCONSTRAINT: case OBJECT_DOMCONSTRAINT:
+						case OBJECT_TYPE: case OBJECT_DOMAIN:
+						case OBJECT_STATISTIC_EXT: case OBJECT_COLLATION:
+						case OBJECT_INDEX:
+							if (reason && !*reason) *reason = psprintf("DROP of this class during an active "
+																		"branch affects MAIN's catalog (pg_class / "
+																		"pg_attribute / pg_index etc.) and will "
+																		"cause a schema mismatch on apply (§A7 "
+																		"DDL RESTRICTED 0A000 — schema-drift guard)");
 							return false;
-						}
-						switch (d->removeType)
-						{
-							case OBJECT_TABLE: case OBJECT_VIEW: case OBJECT_MATVIEW:
-							case OBJECT_SEQUENCE: case OBJECT_FOREIGN_TABLE: case OBJECT_COLUMN:
-							case OBJECT_POLICY: case OBJECT_TRIGGER: case OBJECT_RULE:
-							case OBJECT_TABCONSTRAINT: case OBJECT_DOMCONSTRAINT:
-							case OBJECT_INDEX:
-								if (reason && !*reason) *reason = psprintf("DROP of this class during an active "
-																			"branch affects MAIN's catalog (pg_class / "
-																			"pg_attribute / pg_index etc.) and will "
-																			"cause a schema mismatch on apply (§A7 "
-																			"DDL RESTRICTED 0A000 — schema-drift guard)");
-								return false;
-							default:
-								break;
-						}
+						default:
+							break;
 					}
 				}
 			}
@@ -1600,6 +1728,144 @@ overlay_guard_ddl_ok_for_branch(Node *parsetree, char **operation,
 			}
 			return true;
 		}
+
+		case T_CreateTableAsStmt:
+		{
+			/* CREATE TABLE AS / SELECT INTO / CREATE MATERIALIZED VIEW.  The
+			 * query executes against the branch overlay, so the new MAIN
+			 * relation is filled with branch-private delta rows — a direct
+			 * isolation leak that survives discard_branch, and a matview then
+			 * poisons the next create_branch's G01 scan.  A TEMP target is
+			 * out of scope and already returned true above. */
+			CreateTableAsStmt *c = (CreateTableAsStmt *) parsetree;
+			if (operation) *operation = pstrdup(c->objtype == OBJECT_MATVIEW ?
+												"CREATE MATERIALIZED VIEW" : "CREATE TABLE AS");
+			if (reason) *reason = psprintf("%s inside an active branch runs its query against the branch "
+										  "OVERLAY and materialises branch-private delta rows into a new "
+										  "MAIN relation; those rows leak into MAIN and survive "
+										  "discard_branch (§A7 DDL RESTRICTED 0A000 — schema-drift guard)",
+										  operation ? *operation : "CREATE TABLE AS");
+			return false;
+		}
+
+		case T_ViewStmt:
+			if (operation) *operation = pstrdup("CREATE VIEW");
+			if (reason) *reason = psprintf("CREATE VIEW leaves a new relkind 'v' relation in MAIN during an "
+										  "active branch; it survives discard_branch and the next "
+										  "create_branch aborts its G01 scan (VIEWs are an unsupported "
+										  "relkind) (§A7 DDL RESTRICTED 0A000 — schema-drift guard)");
+			return false;
+
+		case T_CreateTrigStmt:
+			if (operation) *operation = pstrdup("CREATE TRIGGER");
+			if (reason) *reason = psprintf("CREATE TRIGGER installs a user trigger on MAIN during an active "
+										  "branch; G01 rejects user triggers and a trigger would not fire "
+										  "for the branch writes redirected to the delta, diverging from "
+										  "apply-time replay (§A7 DDL RESTRICTED 0A000 — schema-drift guard)");
+			return false;
+
+		case T_CreateForeignTableStmt:
+			if (operation) *operation = pstrdup("CREATE FOREIGN TABLE");
+			if (reason) *reason = psprintf("CREATE FOREIGN TABLE leaves a new relkind 'f' relation in MAIN "
+										  "during an active branch; it survives discard_branch and the next "
+										  "create_branch aborts its G01 scan (foreign tables are an "
+										  "unsupported relkind) (§A7 DDL RESTRICTED 0A000 — schema-drift guard)");
+			return false;
+
+		case T_CompositeTypeStmt:
+			if (operation) *operation = pstrdup("CREATE TYPE");
+			if (reason) *reason = psprintf("CREATE TYPE ... AS (...) leaves a new relkind 'c' composite-type "
+										  "relation in MAIN during an active branch; it survives discard_branch "
+										  "and the next create_branch aborts its G01 scan (composite types are "
+										  "an unsupported relkind) (§A7 DDL RESTRICTED 0A000 — schema-drift guard)");
+			return false;
+
+		case T_CreateEnumStmt:
+		case T_CreateRangeStmt:
+		case T_AlterEnumStmt:
+		case T_DefineStmt:
+			{
+				/* CREATE TYPE (shell / base) and CREATE COLLATION are both
+				 * persistent schema objects and share T_DefineStmt with the
+				 * code-object kinds (CREATE OPERATOR / AGGREGATE / TEXT
+				 * SEARCH), which stay allowed. */
+				DefineStmt *d = NULL;
+
+				if (nodeTag(parsetree) == T_DefineStmt)
+					d = (DefineStmt *) parsetree;
+
+				if (d != NULL && d->kind == OBJECT_COLLATION)
+				{
+					if (operation) *operation = pstrdup("CREATE COLLATION");
+					if (reason) *reason = psprintf("CREATE COLLATION leaves a new persistent pg_collation "
+												  "object in MAIN during an active branch; a column's "
+												  "collation participates in the managed-table PK identity "
+												  "and the object survives discard_branch (§A7 DDL "
+												  "RESTRICTED 0A000 — schema-drift guard)");
+					return false;
+				}
+				if (d != NULL && d->kind != OBJECT_TYPE)
+					return true;
+				if (operation) *operation = pstrdup("CREATE/ALTER TYPE");
+				if (reason) *reason = psprintf("CREATE/ALTER TYPE leaves or mutates a new persistent type "
+											  "object in MAIN during an active branch; a branch cannot use it "
+											  "(CREATE TABLE is itself blocked) and it survives "
+											  "discard_branch (§A7 DDL RESTRICTED 0A000 — schema-drift guard)");
+				return false;
+			}
+
+		case T_CreateSeqStmt:
+			if (operation) *operation = pstrdup("CREATE SEQUENCE");
+			if (reason) *reason = psprintf("CREATE SEQUENCE leaves a new relkind 'S' relation in MAIN during an "
+										  "active branch; its global nextval state and options survive "
+										  "discard_branch (§A7 DDL RESTRICTED 0A000 — schema-drift guard)");
+			return false;
+
+		case T_AlterSeqStmt:
+			if (operation) *operation = pstrdup("ALTER SEQUENCE");
+			if (reason) *reason = psprintf("ALTER SEQUENCE mutates a MAIN sequence in place (increment / restart "
+										  "/ ownership) during an active branch; the change is global to MAIN "
+										  "and survives discard_branch (§A7 DDL RESTRICTED 0A000 — "
+										  "schema-drift guard)");
+			return false;
+
+		case T_CreateDomainStmt:
+			if (operation) *operation = pstrdup("CREATE DOMAIN");
+			if (reason) *reason = psprintf("CREATE DOMAIN leaves a new persistent type object in MAIN during an "
+										  "active branch; a branch cannot use it (CREATE TABLE is itself "
+										  "blocked) and it survives discard_branch (§A7 DDL RESTRICTED 0A000 — "
+										  "schema-drift guard)");
+			return false;
+
+		case T_AlterDomainStmt:
+			if (operation) *operation = pstrdup("ALTER DOMAIN");
+			if (reason) *reason = psprintf("ALTER DOMAIN mutates a MAIN domain in place (constraint / default / "
+										  "not-null) during an active branch; the change is global to MAIN and "
+										  "survives discard_branch (§A7 DDL RESTRICTED 0A000 — schema-drift guard)");
+			return false;
+
+		case T_CreateStatsStmt:
+			if (operation) *operation = pstrdup("CREATE STATISTICS");
+			if (reason) *reason = psprintf("CREATE STATISTICS builds an extended planner-statistics object over "
+										  "MAIN columns during an active branch; like CREATE INDEX it changes "
+										  "MAIN-side plan costs from inside the branch and the object survives "
+										  "discard_branch (§A7 DDL RESTRICTED 0A000 — schema-drift guard)");
+			return false;
+
+		case T_AlterStatsStmt:
+			if (operation) *operation = pstrdup("ALTER STATISTICS");
+			if (reason) *reason = psprintf("ALTER STATISTICS retunes a MAIN statistics object in place during an "
+										  "active branch; the change is global to MAIN and survives "
+										  "discard_branch (§A7 DDL RESTRICTED 0A000 — schema-drift guard)");
+			return false;
+
+		case T_AlterCollationStmt:
+			if (operation) *operation = pstrdup("ALTER COLLATION");
+			if (reason) *reason = psprintf("ALTER COLLATION ... REFRESH VERSION retunes a MAIN collation in place "
+										  "during an active branch; the change is global to MAIN, participates in "
+										  "the managed-table PK identity and survives discard_branch (§A7 DDL "
+										  "RESTRICTED 0A000 — schema-drift guard)");
+			return false;
 
 		case T_ReindexStmt:
 			if (operation) *operation = pstrdup("REINDEX");
@@ -1658,6 +1924,23 @@ overlay_guard_ddl_ok_for_branch(Node *parsetree, char **operation,
 			if (reason) *reason = psprintf("ALTER OWNER mutates pg_class.relowner in place on MAIN; writes "
 										  "from the branch by original owner during apply may get ACL-rejected "
 										  "after apply commits (§A7 DDL RESTRICTED 0A000 — schema-drift guard)");
+			return false;
+		case T_DropOwnedStmt:
+			if (operation) *operation = pstrdup("DROP OWNED");
+			if (reason) *reason = psprintf("DROP OWNED BY a role drops every object the role owns in this "
+										  "database during an active branch — including managed MAIN "
+										  "tables (measured live: it removed a managed table out from "
+										  "under the running branch).  A role target names no object, so "
+										  "it cannot be classified and stays restricted (§A7 DDL "
+										  "RESTRICTED 0A000 — schema-drift guard)");
+			return false;
+		case T_ReassignOwnedStmt:
+			if (operation) *operation = pstrdup("REASSIGN OWNED");
+			if (reason) *reason = psprintf("REASSIGN OWNED rewrites pg_class.relowner in place for every "
+										  "object the source role owns during an active branch — the same "
+										  "MAIN catalog mutation ALTER ... OWNER TO is already rejected "
+										  "for, and a role target names no object to classify (§A7 DDL "
+										  "RESTRICTED 0A000 — schema-drift guard)");
 			return false;
 
 		default:

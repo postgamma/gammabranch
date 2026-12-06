@@ -36,6 +36,20 @@ DROP TABLE IF EXISTS public.a9_users CASCADE;
 DROP TABLE IF EXISTS public.a9_orders CASCADE;
 DROP TABLE IF EXISTS public.a9_products CASCADE;
 DROP TABLE IF EXISTS public.r_ctx_bug_t CASCADE;
+DROP SEQUENCE IF EXISTS public.a7_seq;
+DROP SEQUENCE IF EXISTS public.a7_new_seq;
+DROP TYPE IF EXISTS public.a7_enum CASCADE;
+DROP TYPE IF EXISTS public.a7_new_enum CASCADE;
+DROP TYPE IF EXISTS public.a7_new_range CASCADE;
+DROP TYPE IF EXISTS public.a7_new_composite CASCADE;
+DROP DOMAIN IF EXISTS public.a7_dom CASCADE;
+DROP DOMAIN IF EXISTS public.a7_new_dom CASCADE;
+DROP STATISTICS IF EXISTS public.a7_stats;
+DROP STATISTICS IF EXISTS public.a7_new_stats;
+DROP TABLE IF EXISTS public.a7_collusers CASCADE;
+DROP COLLATION IF EXISTS public.a7_new_coll CASCADE;
+DROP COLLATION IF EXISTS public.a7_coll CASCADE;
+DROP SCHEMA IF EXISTS a7_sch CASCADE;
 DROP EXTENSION IF EXISTS overlay_branch CASCADE;
 RESET client_min_messages;
 CREATE EXTENSION IF NOT EXISTS overlay_branch;
@@ -68,6 +82,24 @@ INSERT INTO public.a7_users  (id, name, created_at)
   VALUES (1,'alice','2026-01-01'),(2,'bob','2026-01-02');
 INSERT INTO public.a7_orders (id, user_id, amount, note)
   VALUES (11,1,10.00,'u1o1'),(12,1,20.50,'u1o2'),(21,2,99.99,'u2o1');
+/* A7_D20..D28 fixtures: an in-scope SEQUENCE (relkind 'S', G01-clean) and
+ * an ENUM (no pg_class row, G01-clean) pre-created in MAIN, so the ALTER /
+ * DROP negative cases below have a real target.  A COMPOSITE type is
+ * deliberately NOT used as a fixture: its relkind 'c' pg_class entry would
+ * poison the G01 scan of every later create_branch in this file. */
+CREATE SEQUENCE public.a7_seq;
+CREATE TYPE public.a7_enum AS ENUM ('a','b');
+CREATE DOMAIN public.a7_dom AS int CHECK (VALUE > 0);
+CREATE STATISTICS public.a7_stats ON id, name FROM public.a7_users;
+/* A7_D37..D40 fixture: a DETERMINISTIC collation referenced by a managed
+ * table's PK column, so that DROP COLLATION ... CASCADE would (if unguarded)
+ * cascade into a managed table and DROP that PK column out from under the
+ * branch.  G01-clean (deterministic collation on a PK column). */
+CREATE COLLATION public.a7_coll (LOCALE = 'C');
+CREATE TABLE public.a7_collusers (
+  id text COLLATE public.a7_coll PRIMARY KEY,
+  v  int
+);
 /* ---- A7_D2: CREATE + FIRST-USE POPULATE + REGISTRY COUNT = 2.
  *      Registry snapshot is deferred to the first use_branch / apply_branch
  *      (not create_branch) so create→CREATE TABLE→use ordering works.
@@ -437,6 +469,11 @@ SELECT public.discard_branch('br_a7_pk');
  *      Catch with BEGIN/EXCEPTION inside DO block and report WARNING only
  *      on failure (ERRORs would pollute the expected output diff).
  * ---- */
+/* A7_D44..D46 fixture: an in-scope user SCHEMA holding a managed table, so
+ * DROP SCHEMA ... CASCADE would (if unguarded) cascade into it and drop the
+ * table out from under the running branch.  G01-clean (ordinary heap + PK). */
+CREATE SCHEMA a7_sch;
+CREATE TABLE a7_sch.t (id int PRIMARY KEY, v text);
 SELECT create_branch('br_a7_ddl_inside');
  create_branch 
 ---------------
@@ -507,6 +544,760 @@ SELECT 'PASS:A7_D10_DDL_DROP_INSIDE_BRANCH_0A000' AS a7_d10
                   a7_d10                  
 ------------------------------------------
  PASS:A7_D10_DDL_DROP_INSIDE_BRANCH_0A000
+(1 row)
+
+/* ---- A7_D13..D19: deny-list gap — DDL that leaves a NEW persistent MAIN
+ *      object (or materialises branch-private overlay rows) must also be
+ *      blocked inside a branch:
+ *        CTAS / SELECT INTO / CREATE MATERIALIZED VIEW run the query against
+ *        the branch OVERLAY and write the branch-private rows into a new MAIN
+ *        relation (isolation leak surviving discard); CREATE VIEW leaves an
+ *        unsupported relkind 'v' that poisons the next create_branch G01 scan;
+ *        CREATE TRIGGER leaves a G01 category-2 user trigger on MAIN.
+ *      A session-private TEMP target is out of scope and MUST stay allowed.
+ * ---- */
+-- (d) CREATE TABLE AS → 0A000
+DO $$ BEGIN
+  BEGIN
+    CREATE TABLE public.a7_ctas AS SELECT * FROM public.a7_users;
+    RAISE WARNING 'FAIL:A7_D13 — CTAS inside branch did not raise 0A000';
+  EXCEPTION WHEN feature_not_supported THEN
+    IF SQLERRM NOT LIKE '%§A7%' THEN
+      RAISE WARNING 'FAIL:A7_D13 — missing §A7 marker: %', SQLERRM;
+    END IF;
+  WHEN OTHERS THEN
+    RAISE WARNING 'FAIL:A7_D13 — wrong SQLSTATE=%, SQLERRM=%', SQLSTATE, SQLERRM;
+  END;
+END $$;
+SELECT 'PASS:A7_D13_CTAS_INSIDE_BRANCH_0A000' AS a7_d13
+ WHERE current_branch() = 'br_a7_ddl_inside';
+                a7_d13                
+--------------------------------------
+ PASS:A7_D13_CTAS_INSIDE_BRANCH_0A000
+(1 row)
+
+-- (e) SELECT INTO → 0A000.  NOTE: a bare `SELECT ... INTO tbl` inside a
+--      PL/pgSQL block is parsed as PL/pgSQL's variable-assignment SELECT INTO,
+--      so route the SQL-level form through dynamic EXECUTE (SPI → utility).
+DO $$ BEGIN
+  BEGIN
+    EXECUTE 'SELECT * INTO public.a7_sint FROM public.a7_users';
+    RAISE WARNING 'FAIL:A7_D14 — SELECT INTO inside branch did not raise 0A000';
+  EXCEPTION WHEN feature_not_supported THEN
+    IF SQLERRM NOT LIKE '%§A7%' THEN
+      RAISE WARNING 'FAIL:A7_D14 — missing §A7 marker: %', SQLERRM;
+    END IF;
+  WHEN OTHERS THEN
+    RAISE WARNING 'FAIL:A7_D14 — wrong SQLSTATE=%, SQLERRM=%', SQLSTATE, SQLERRM;
+  END;
+END $$;
+SELECT 'PASS:A7_D14_SELECT_INTO_INSIDE_BRANCH_0A000' AS a7_d14
+ WHERE current_branch() = 'br_a7_ddl_inside';
+                   a7_d14                    
+---------------------------------------------
+ PASS:A7_D14_SELECT_INTO_INSIDE_BRANCH_0A000
+(1 row)
+
+-- (f) CREATE MATERIALIZED VIEW → 0A000
+DO $$ BEGIN
+  BEGIN
+    CREATE MATERIALIZED VIEW public.a7_mv AS SELECT * FROM public.a7_users;
+    RAISE WARNING 'FAIL:A7_D15 — MATVIEW inside branch did not raise 0A000';
+  EXCEPTION WHEN feature_not_supported THEN
+    IF SQLERRM NOT LIKE '%§A7%' THEN
+      RAISE WARNING 'FAIL:A7_D15 — missing §A7 marker: %', SQLERRM;
+    END IF;
+  WHEN OTHERS THEN
+    RAISE WARNING 'FAIL:A7_D15 — wrong SQLSTATE=%, SQLERRM=%', SQLSTATE, SQLERRM;
+  END;
+END $$;
+SELECT 'PASS:A7_D15_MATVIEW_INSIDE_BRANCH_0A000' AS a7_d15
+ WHERE current_branch() = 'br_a7_ddl_inside';
+                 a7_d15                  
+-----------------------------------------
+ PASS:A7_D15_MATVIEW_INSIDE_BRANCH_0A000
+(1 row)
+
+-- (g) CREATE VIEW → 0A000
+DO $$ BEGIN
+  BEGIN
+    CREATE VIEW public.a7_view AS SELECT * FROM public.a7_users;
+    RAISE WARNING 'FAIL:A7_D16 — CREATE VIEW inside branch did not raise 0A000';
+  EXCEPTION WHEN feature_not_supported THEN
+    IF SQLERRM NOT LIKE '%§A7%' THEN
+      RAISE WARNING 'FAIL:A7_D16 — missing §A7 marker: %', SQLERRM;
+    END IF;
+  WHEN OTHERS THEN
+    RAISE WARNING 'FAIL:A7_D16 — wrong SQLSTATE=%, SQLERRM=%', SQLSTATE, SQLERRM;
+  END;
+END $$;
+SELECT 'PASS:A7_D16_CREATE_VIEW_INSIDE_BRANCH_0A000' AS a7_d16
+ WHERE current_branch() = 'br_a7_ddl_inside';
+                   a7_d16                    
+---------------------------------------------
+ PASS:A7_D16_CREATE_VIEW_INSIDE_BRANCH_0A000
+(1 row)
+
+-- (h) CREATE TRIGGER → 0A000 (the gate fires before the function is resolved)
+DO $$ BEGIN
+  BEGIN
+    CREATE TRIGGER a7_trg AFTER INSERT ON public.a7_users
+      FOR EACH ROW EXECUTE FUNCTION overlay_branch.no_such_fn();
+    RAISE WARNING 'FAIL:A7_D17 — CREATE TRIGGER inside branch did not raise 0A000';
+  EXCEPTION WHEN feature_not_supported THEN
+    IF SQLERRM NOT LIKE '%§A7%' THEN
+      RAISE WARNING 'FAIL:A7_D17 — missing §A7 marker: %', SQLERRM;
+    END IF;
+  WHEN OTHERS THEN
+    RAISE WARNING 'FAIL:A7_D17 — wrong SQLSTATE=%, SQLERRM=%', SQLSTATE, SQLERRM;
+  END;
+END $$;
+SELECT 'PASS:A7_D17_CREATE_TRIGGER_INSIDE_BRANCH_0A000' AS a7_d17
+ WHERE current_branch() = 'br_a7_ddl_inside';
+                     a7_d17                     
+------------------------------------------------
+ PASS:A7_D17_CREATE_TRIGGER_INSIDE_BRANCH_0A000
+(1 row)
+
+-- (i) session-private TEMP CTAS stays ALLOWED (out of scope).
+CREATE TEMP TABLE a7_tctas AS SELECT * FROM public.a7_users;
+SELECT 'PASS:A7_D18_TEMP_CTAS_ALLOWED' AS a7_d18
+ WHERE to_regclass('pg_temp.a7_tctas') IS NOT NULL;
+            a7_d18             
+-------------------------------
+ PASS:A7_D18_TEMP_CTAS_ALLOWED
+(1 row)
+
+DROP TABLE a7_tctas;
+-- (j) no persistent MAIN object leaked from any blocked statement above.
+SELECT CASE WHEN to_regclass('public.a7_ctas') IS NULL
+             AND to_regclass('public.a7_sint') IS NULL
+             AND to_regclass('public.a7_mv') IS NULL
+             AND to_regclass('public.a7_view') IS NULL
+             AND NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'a7_trg')
+        THEN 'PASS:A7_D19_NO_LEAKED_MAIN_OBJECT'
+        ELSE 'FAIL:A7_D19 — a blocked DDL left a MAIN object behind'
+       END AS a7_d19;
+              a7_d19               
+-----------------------------------
+ PASS:A7_D19_NO_LEAKED_MAIN_OBJECT
+(1 row)
+
+/* ---- A7_D20..D28: deny-list gap #2 — TYPE and SEQUENCE DDL.
+ *      CREATE TYPE in every form, CREATE SEQUENCE and ALTER SEQUENCE each
+ *      leave or mutate a NEW persistent MAIN object that survives
+ *      discard_branch: a composite type ("AS (...)") is a relkind 'c'
+ *      pg_class entry that poisons the NEXT create_branch G01 scan, while
+ *      enum / range / sequence live in the shared catalog and cannot be
+ *      used from inside a branch (CREATE TABLE is itself blocked).  DROP
+ *      TYPE would drop a MAIN type out from under an active branch.  A
+ *      session-private TEMP SEQUENCE stays out of scope and MUST pass.
+ *      (The shared fixtures public.a7_seq / public.a7_enum are G01-clean:
+ *      sequence = relkind 'S' is whitelisted; enum has no pg_class row.)
+ * ---- */
+-- (k) CREATE TYPE ... AS (...)   composite → 0A000
+DO $$ BEGIN
+  BEGIN
+    CREATE TYPE public.a7_new_composite AS (a int, b text);
+    RAISE WARNING 'FAIL:A7_D20 — CREATE TYPE composite inside branch did not raise 0A000';
+  EXCEPTION WHEN feature_not_supported THEN
+    IF SQLERRM NOT LIKE '%§A7%' THEN
+      RAISE WARNING 'FAIL:A7_D20 — missing §A7 marker: %', SQLERRM;
+    END IF;
+  WHEN OTHERS THEN
+    RAISE WARNING 'FAIL:A7_D20 — wrong SQLSTATE=%, SQLERRM=%', SQLSTATE, SQLERRM;
+  END;
+END $$;
+SELECT 'PASS:A7_D20_CREATE_TYPE_COMPOSITE_INSIDE_BRANCH_0A000' AS a7_d20
+ WHERE current_branch() = 'br_a7_ddl_inside';
+                        a7_d20                         
+-------------------------------------------------------
+ PASS:A7_D20_CREATE_TYPE_COMPOSITE_INSIDE_BRANCH_0A000
+(1 row)
+
+-- (l) CREATE TYPE ... AS ENUM → 0A000
+DO $$ BEGIN
+  BEGIN
+    CREATE TYPE public.a7_new_enum AS ENUM ('x','y');
+    RAISE WARNING 'FAIL:A7_D21 — CREATE TYPE enum inside branch did not raise 0A000';
+  EXCEPTION WHEN feature_not_supported THEN
+    IF SQLERRM NOT LIKE '%§A7%' THEN
+      RAISE WARNING 'FAIL:A7_D21 — missing §A7 marker: %', SQLERRM;
+    END IF;
+  WHEN OTHERS THEN
+    RAISE WARNING 'FAIL:A7_D21 — wrong SQLSTATE=%, SQLERRM=%', SQLSTATE, SQLERRM;
+  END;
+END $$;
+SELECT 'PASS:A7_D21_CREATE_TYPE_ENUM_INSIDE_BRANCH_0A000' AS a7_d21
+ WHERE current_branch() = 'br_a7_ddl_inside';
+                      a7_d21                      
+--------------------------------------------------
+ PASS:A7_D21_CREATE_TYPE_ENUM_INSIDE_BRANCH_0A000
+(1 row)
+
+-- (m) CREATE TYPE ... AS RANGE → 0A000
+DO $$ BEGIN
+  BEGIN
+    CREATE TYPE public.a7_new_range AS RANGE (subtype = int4);
+    RAISE WARNING 'FAIL:A7_D22 — CREATE TYPE range inside branch did not raise 0A000';
+  EXCEPTION WHEN feature_not_supported THEN
+    IF SQLERRM NOT LIKE '%§A7%' THEN
+      RAISE WARNING 'FAIL:A7_D22 — missing §A7 marker: %', SQLERRM;
+    END IF;
+  WHEN OTHERS THEN
+    RAISE WARNING 'FAIL:A7_D22 — wrong SQLSTATE=%, SQLERRM=%', SQLSTATE, SQLERRM;
+  END;
+END $$;
+SELECT 'PASS:A7_D22_CREATE_TYPE_RANGE_INSIDE_BRANCH_0A000' AS a7_d22
+ WHERE current_branch() = 'br_a7_ddl_inside';
+                      a7_d22                       
+---------------------------------------------------
+ PASS:A7_D22_CREATE_TYPE_RANGE_INSIDE_BRANCH_0A000
+(1 row)
+
+-- (n) CREATE SEQUENCE → 0A000
+DO $$ BEGIN
+  BEGIN
+    CREATE SEQUENCE public.a7_new_seq;
+    RAISE WARNING 'FAIL:A7_D23 — CREATE SEQUENCE inside branch did not raise 0A000';
+  EXCEPTION WHEN feature_not_supported THEN
+    IF SQLERRM NOT LIKE '%§A7%' THEN
+      RAISE WARNING 'FAIL:A7_D23 — missing §A7 marker: %', SQLERRM;
+    END IF;
+  WHEN OTHERS THEN
+    RAISE WARNING 'FAIL:A7_D23 — wrong SQLSTATE=%, SQLERRM=%', SQLSTATE, SQLERRM;
+  END;
+END $$;
+SELECT 'PASS:A7_D23_CREATE_SEQUENCE_INSIDE_BRANCH_0A000' AS a7_d23
+ WHERE current_branch() = 'br_a7_ddl_inside';
+                     a7_d23                      
+-------------------------------------------------
+ PASS:A7_D23_CREATE_SEQUENCE_INSIDE_BRANCH_0A000
+(1 row)
+
+-- (o) ALTER SEQUENCE (mutates the MAIN sequence in place) → 0A000
+DO $$ BEGIN
+  BEGIN
+    ALTER SEQUENCE public.a7_seq INCREMENT BY 5;
+    RAISE WARNING 'FAIL:A7_D24 — ALTER SEQUENCE inside branch did not raise 0A000';
+  EXCEPTION WHEN feature_not_supported THEN
+    IF SQLERRM NOT LIKE '%§A7%' THEN
+      RAISE WARNING 'FAIL:A7_D24 — missing §A7 marker: %', SQLERRM;
+    END IF;
+  WHEN OTHERS THEN
+    RAISE WARNING 'FAIL:A7_D24 — wrong SQLSTATE=%, SQLERRM=%', SQLSTATE, SQLERRM;
+  END;
+END $$;
+SELECT 'PASS:A7_D24_ALTER_SEQUENCE_INSIDE_BRANCH_0A000' AS a7_d24
+ WHERE current_branch() = 'br_a7_ddl_inside';
+                     a7_d24                     
+------------------------------------------------
+ PASS:A7_D24_ALTER_SEQUENCE_INSIDE_BRANCH_0A000
+(1 row)
+
+-- (p) ALTER TYPE ... ADD VALUE (AlterEnumStmt) → 0A000
+DO $$ BEGIN
+  BEGIN
+    ALTER TYPE public.a7_enum ADD VALUE 'c';
+    RAISE WARNING 'FAIL:A7_D25 — ALTER TYPE ADD VALUE inside branch did not raise 0A000';
+  EXCEPTION WHEN feature_not_supported THEN
+    IF SQLERRM NOT LIKE '%§A7%' THEN
+      RAISE WARNING 'FAIL:A7_D25 — missing §A7 marker: %', SQLERRM;
+    END IF;
+  WHEN OTHERS THEN
+    RAISE WARNING 'FAIL:A7_D25 — wrong SQLSTATE=%, SQLERRM=%', SQLSTATE, SQLERRM;
+  END;
+END $$;
+SELECT 'PASS:A7_D25_ALTER_TYPE_ADD_VALUE_INSIDE_BRANCH_0A000' AS a7_d25
+ WHERE current_branch() = 'br_a7_ddl_inside';
+                        a7_d25                        
+------------------------------------------------------
+ PASS:A7_D25_ALTER_TYPE_ADD_VALUE_INSIDE_BRANCH_0A000
+(1 row)
+
+-- (q) DROP TYPE → 0A000 (the DROP list holds a TypeName, not a List)
+DO $$ BEGIN
+  BEGIN
+    DROP TYPE public.a7_enum;
+    RAISE WARNING 'FAIL:A7_D26 — DROP TYPE inside branch did not raise 0A000';
+  EXCEPTION WHEN feature_not_supported THEN
+    IF SQLERRM NOT LIKE '%§A7%' THEN
+      RAISE WARNING 'FAIL:A7_D26 — missing §A7 marker: %', SQLERRM;
+    END IF;
+  WHEN OTHERS THEN
+    RAISE WARNING 'FAIL:A7_D26 — wrong SQLSTATE=%, SQLERRM=%', SQLSTATE, SQLERRM;
+  END;
+END $$;
+SELECT 'PASS:A7_D26_DROP_TYPE_INSIDE_BRANCH_0A000' AS a7_d26
+ WHERE current_branch() = 'br_a7_ddl_inside';
+                  a7_d26                   
+-------------------------------------------
+ PASS:A7_D26_DROP_TYPE_INSIDE_BRANCH_0A000
+(1 row)
+
+-- (r) session-private TEMP SEQUENCE stays ALLOWED (out of scope).
+CREATE TEMP SEQUENCE a7_tseq;
+SELECT 'PASS:A7_D27_TEMP_SEQUENCE_ALLOWED' AS a7_d27
+ WHERE to_regclass('pg_temp.a7_tseq') IS NOT NULL;
+              a7_d27               
+-----------------------------------
+ PASS:A7_D27_TEMP_SEQUENCE_ALLOWED
+(1 row)
+
+DROP SEQUENCE a7_tseq;
+-- (s) no persistent MAIN object leaked, and the fixtures survived intact.
+SELECT CASE
+         WHEN to_regclass('public.a7_new_seq') IS NULL
+          AND to_regclass('public.a7_seq') IS NOT NULL
+          AND NOT EXISTS (SELECT 1 FROM pg_type
+                           WHERE typname IN ('a7_new_composite',
+                                             'a7_new_enum',
+                                             'a7_new_range'))
+          AND EXISTS (SELECT 1 FROM pg_type WHERE typname = 'a7_enum')
+        THEN 'PASS:A7_D28_NO_LEAKED_MAIN_TYPE_OR_SEQUENCE'
+        ELSE 'FAIL:A7_D28 — a blocked DDL left a MAIN object behind'
+       END AS a7_d28;
+                   a7_d28                    
+---------------------------------------------
+ PASS:A7_D28_NO_LEAKED_MAIN_TYPE_OR_SEQUENCE
+(1 row)
+
+/* ---- A7_D29..D32: deny-list gap #3 — DOMAIN DDL (same family as TYPE).
+ *      CREATE DOMAIN leaves a new persistent type object; ALTER DOMAIN
+ *      mutates a MAIN domain in place; DROP DOMAIN would drop a MAIN type
+ *      out from under an active branch (measured live: it really did remove
+ *      the MAIN domain).  The fixtures public.a7_dom (MAIN) is G01-clean --
+ *      a domain has no pg_class row.  A session-private TEMP target stays
+ *      out of scope (a TEMP domain is not expressible, so no positive
+ *      case here).
+ * ---- */
+-- (t) CREATE DOMAIN → 0A000
+DO $$ BEGIN
+  BEGIN
+    CREATE DOMAIN public.a7_new_dom AS int CHECK (VALUE > 0);
+    RAISE WARNING 'FAIL:A7_D29 — CREATE DOMAIN inside branch did not raise 0A000';
+  EXCEPTION WHEN feature_not_supported THEN
+    IF SQLERRM NOT LIKE '%§A7%' THEN
+      RAISE WARNING 'FAIL:A7_D29 — missing §A7 marker: %', SQLERRM;
+    END IF;
+  WHEN OTHERS THEN
+    RAISE WARNING 'FAIL:A7_D29 — wrong SQLSTATE=%, SQLERRM=%', SQLSTATE, SQLERRM;
+  END;
+END $$;
+SELECT 'PASS:A7_D29_CREATE_DOMAIN_INSIDE_BRANCH_0A000' AS a7_d29
+ WHERE current_branch() = 'br_a7_ddl_inside';
+                    a7_d29                     
+-----------------------------------------------
+ PASS:A7_D29_CREATE_DOMAIN_INSIDE_BRANCH_0A000
+(1 row)
+
+-- (u) ALTER DOMAIN ... ADD CONSTRAINT → 0A000
+DO $$ BEGIN
+  BEGIN
+    ALTER DOMAIN public.a7_dom ADD CONSTRAINT c2 CHECK (VALUE < 1000);
+    RAISE WARNING 'FAIL:A7_D30 — ALTER DOMAIN inside branch did not raise 0A000';
+  EXCEPTION WHEN feature_not_supported THEN
+    IF SQLERRM NOT LIKE '%§A7%' THEN
+      RAISE WARNING 'FAIL:A7_D30 — missing §A7 marker: %', SQLERRM;
+    END IF;
+  WHEN OTHERS THEN
+    RAISE WARNING 'FAIL:A7_D30 — wrong SQLSTATE=%, SQLERRM=%', SQLSTATE, SQLERRM;
+  END;
+END $$;
+SELECT 'PASS:A7_D30_ALTER_DOMAIN_INSIDE_BRANCH_0A000' AS a7_d30
+ WHERE current_branch() = 'br_a7_ddl_inside';
+                    a7_d30                    
+----------------------------------------------
+ PASS:A7_D30_ALTER_DOMAIN_INSIDE_BRANCH_0A000
+(1 row)
+
+-- (v) DROP DOMAIN → 0A000
+DO $$ BEGIN
+  BEGIN
+    DROP DOMAIN public.a7_dom;
+    RAISE WARNING 'FAIL:A7_D31 — DROP DOMAIN inside branch did not raise 0A000';
+  EXCEPTION WHEN feature_not_supported THEN
+    IF SQLERRM NOT LIKE '%§A7%' THEN
+      RAISE WARNING 'FAIL:A7_D31 — missing §A7 marker: %', SQLERRM;
+    END IF;
+  WHEN OTHERS THEN
+    RAISE WARNING 'FAIL:A7_D31 — wrong SQLSTATE=%, SQLERRM=%', SQLSTATE, SQLERRM;
+  END;
+END $$;
+SELECT 'PASS:A7_D31_DROP_DOMAIN_INSIDE_BRANCH_0A000' AS a7_d31
+ WHERE current_branch() = 'br_a7_ddl_inside';
+                   a7_d31                    
+---------------------------------------------
+ PASS:A7_D31_DROP_DOMAIN_INSIDE_BRANCH_0A000
+(1 row)
+
+-- (w) no leaked MAIN domain, and the fixture survived.
+SELECT CASE
+         WHEN NOT EXISTS (SELECT 1 FROM pg_type WHERE typname = 'a7_new_dom')
+          AND EXISTS (SELECT 1 FROM pg_type WHERE typname = 'a7_dom')
+        THEN 'PASS:A7_D32_NO_LEAKED_MAIN_DOMAIN'
+        ELSE 'FAIL:A7_D32 — a blocked DOMAIN DDL left/dropped a MAIN object'
+       END AS a7_d32;
+              a7_d32               
+-----------------------------------
+ PASS:A7_D32_NO_LEAKED_MAIN_DOMAIN
+(1 row)
+
+/* ---- A7_D33..D36: deny-list gap #4 — extended STATISTICS DDL (same family
+ *      as TYPE/DOMAIN).  CREATE STATISTICS builds a persistent MAIN
+ *      pg_statistic_ext object; ALTER STATISTICS retunes it in place; DROP
+ *      STATISTICS would drop a MAIN object out from under an active branch.
+ *      The fixture public.a7_stats (MAIN) is G01-clean -- extended stats
+ *      have no pg_class row either, so only the deny-list protects them.
+ * ---- */
+-- (x) CREATE STATISTICS → 0A000
+DO $$ BEGIN
+  BEGIN
+    CREATE STATISTICS public.a7_new_stats ON id, name FROM public.a7_users;
+    RAISE WARNING 'FAIL:A7_D33 — CREATE STATISTICS inside branch did not raise 0A000';
+  EXCEPTION WHEN feature_not_supported THEN
+    IF SQLERRM NOT LIKE '%§A7%' THEN
+      RAISE WARNING 'FAIL:A7_D33 — missing §A7 marker: %', SQLERRM;
+    END IF;
+  WHEN OTHERS THEN
+    RAISE WARNING 'FAIL:A7_D33 — wrong SQLSTATE=%, SQLERRM=%', SQLSTATE, SQLERRM;
+  END;
+END $$;
+SELECT 'PASS:A7_D33_CREATE_STATISTICS_INSIDE_BRANCH_0A000' AS a7_d33
+ WHERE current_branch() = 'br_a7_ddl_inside';
+                      a7_d33                       
+---------------------------------------------------
+ PASS:A7_D33_CREATE_STATISTICS_INSIDE_BRANCH_0A000
+(1 row)
+
+-- (y) ALTER STATISTICS ... SET STATISTICS → 0A000
+DO $$ BEGIN
+  BEGIN
+    ALTER STATISTICS public.a7_stats SET STATISTICS 500;
+    RAISE WARNING 'FAIL:A7_D34 — ALTER STATISTICS inside branch did not raise 0A000';
+  EXCEPTION WHEN feature_not_supported THEN
+    IF SQLERRM NOT LIKE '%§A7%' THEN
+      RAISE WARNING 'FAIL:A7_D34 — missing §A7 marker: %', SQLERRM;
+    END IF;
+  WHEN OTHERS THEN
+    RAISE WARNING 'FAIL:A7_D34 — wrong SQLSTATE=%, SQLERRM=%', SQLSTATE, SQLERRM;
+  END;
+END $$;
+SELECT 'PASS:A7_D34_ALTER_STATISTICS_INSIDE_BRANCH_0A000' AS a7_d34
+ WHERE current_branch() = 'br_a7_ddl_inside';
+                      a7_d34                      
+--------------------------------------------------
+ PASS:A7_D34_ALTER_STATISTICS_INSIDE_BRANCH_0A000
+(1 row)
+
+-- (z) DROP STATISTICS → 0A000
+DO $$ BEGIN
+  BEGIN
+    DROP STATISTICS public.a7_stats;
+    RAISE WARNING 'FAIL:A7_D35 — DROP STATISTICS inside branch did not raise 0A000';
+  EXCEPTION WHEN feature_not_supported THEN
+    IF SQLERRM NOT LIKE '%§A7%' THEN
+      RAISE WARNING 'FAIL:A7_D35 — missing §A7 marker: %', SQLERRM;
+    END IF;
+  WHEN OTHERS THEN
+    RAISE WARNING 'FAIL:A7_D35 — wrong SQLSTATE=%, SQLERRM=%', SQLSTATE, SQLERRM;
+  END;
+END $$;
+SELECT 'PASS:A7_D35_DROP_STATISTICS_INSIDE_BRANCH_0A000' AS a7_d35
+ WHERE current_branch() = 'br_a7_ddl_inside';
+                     a7_d35                      
+-------------------------------------------------
+ PASS:A7_D35_DROP_STATISTICS_INSIDE_BRANCH_0A000
+(1 row)
+
+-- (aa) no leaked MAIN statistics object, and the fixture survived.
+SELECT CASE
+         WHEN NOT EXISTS (SELECT 1 FROM pg_statistic_ext
+                           WHERE stxname = 'a7_new_stats')
+          AND EXISTS (SELECT 1 FROM pg_statistic_ext WHERE stxname = 'a7_stats')
+        THEN 'PASS:A7_D36_NO_LEAKED_MAIN_STATISTICS'
+        ELSE 'FAIL:A7_D36 — a blocked STATISTICS DDL left/dropped a MAIN object'
+       END AS a7_d36;
+                a7_d36                 
+---------------------------------------
+ PASS:A7_D36_NO_LEAKED_MAIN_STATISTICS
+(1 row)
+
+/* ---- A7_D37..D40: deny-list gap #5 — COLLATION DDL (same persistent
+ *      schema-object family as TYPE/DOMAIN/STATISTICS).  A collation is a
+ *      persistent pg_collation object a managed-table column can reference,
+ *      and the column collation participates in the PK identity the branch
+ *      stores (G01 category 8 rejects a non-deterministic PK collation).
+ *      CREATE COLLATION leaves a new MAIN object; ALTER ... REFRESH VERSION
+ *      retunes one in place; DROP ... CASCADE is the worst — measured live it
+ *      cascaded into a managed table and DROPPED its PK column.  The fixture
+ *      public.a7_coll is G01-clean (deterministic, used by a PK column), so
+ *      only the deny-list protects it.
+ * ---- */
+-- (ab) CREATE COLLATION → 0A000
+DO $$ BEGIN
+  BEGIN
+    CREATE COLLATION public.a7_new_coll (LOCALE = 'C');
+    RAISE WARNING 'FAIL:A7_D37 — CREATE COLLATION inside branch did not raise 0A000';
+  EXCEPTION WHEN feature_not_supported THEN
+    IF SQLERRM NOT LIKE '%§A7%' THEN
+      RAISE WARNING 'FAIL:A7_D37 — missing §A7 marker: %', SQLERRM;
+    END IF;
+  WHEN OTHERS THEN
+    RAISE WARNING 'FAIL:A7_D37 — wrong SQLSTATE=%, SQLERRM=%', SQLSTATE, SQLERRM;
+  END;
+END $$;
+SELECT 'PASS:A7_D37_CREATE_COLLATION_INSIDE_BRANCH_0A000' AS a7_d37
+ WHERE current_branch() = 'br_a7_ddl_inside';
+                      a7_d37                      
+--------------------------------------------------
+ PASS:A7_D37_CREATE_COLLATION_INSIDE_BRANCH_0A000
+(1 row)
+
+-- (ac) ALTER COLLATION ... REFRESH VERSION → 0A000
+DO $$ BEGIN
+  BEGIN
+    ALTER COLLATION public.a7_coll REFRESH VERSION;
+    RAISE WARNING 'FAIL:A7_D38 — ALTER COLLATION inside branch did not raise 0A000';
+  EXCEPTION WHEN feature_not_supported THEN
+    IF SQLERRM NOT LIKE '%§A7%' THEN
+      RAISE WARNING 'FAIL:A7_D38 — missing §A7 marker: %', SQLERRM;
+    END IF;
+  WHEN OTHERS THEN
+    RAISE WARNING 'FAIL:A7_D38 — wrong SQLSTATE=%, SQLERRM=%', SQLSTATE, SQLERRM;
+  END;
+END $$;
+SELECT 'PASS:A7_D38_ALTER_COLLATION_INSIDE_BRANCH_0A000' AS a7_d38
+ WHERE current_branch() = 'br_a7_ddl_inside';
+                     a7_d38                      
+-------------------------------------------------
+ PASS:A7_D38_ALTER_COLLATION_INSIDE_BRANCH_0A000
+(1 row)
+
+-- (ad) DROP COLLATION ... CASCADE → 0A000 (must NOT cascade into the
+--      managed table's PK column)
+DO $$ BEGIN
+  BEGIN
+    DROP COLLATION public.a7_coll CASCADE;
+    RAISE WARNING 'FAIL:A7_D39 — DROP COLLATION inside branch did not raise 0A000';
+  EXCEPTION WHEN feature_not_supported THEN
+    IF SQLERRM NOT LIKE '%§A7%' THEN
+      RAISE WARNING 'FAIL:A7_D39 — missing §A7 marker: %', SQLERRM;
+    END IF;
+  WHEN OTHERS THEN
+    RAISE WARNING 'FAIL:A7_D39 — wrong SQLSTATE=%, SQLERRM=%', SQLSTATE, SQLERRM;
+  END;
+END $$;
+SELECT 'PASS:A7_D39_DROP_COLLATION_INSIDE_BRANCH_0A000' AS a7_d39
+ WHERE current_branch() = 'br_a7_ddl_inside';
+                     a7_d39                     
+------------------------------------------------
+ PASS:A7_D39_DROP_COLLATION_INSIDE_BRANCH_0A000
+(1 row)
+
+-- (ae) no leak + cascade defence: the attempted new collation is absent, the
+--      fixture collation survives AND the managed PK column survives (the
+--      CASCADE must not have reached the table).
+SELECT CASE
+         WHEN NOT EXISTS (SELECT 1 FROM pg_collation WHERE collname = 'a7_new_coll')
+          AND EXISTS (SELECT 1 FROM pg_collation WHERE collname = 'a7_coll')
+          AND EXISTS (SELECT 1 FROM pg_attribute a
+                       JOIN pg_class c ON c.oid = a.attrelid
+                       JOIN pg_namespace n ON n.oid = c.relnamespace
+                      WHERE n.nspname = 'public' AND c.relname = 'a7_collusers'
+                        AND a.attname = 'id' AND a.attnum > 0 AND NOT a.attisdropped)
+        THEN 'PASS:A7_D40_NO_LEAKED_MAIN_COLLATION_AND_PK_SURVIVED'
+        ELSE 'FAIL:A7_D40 — a blocked COLLATION DDL left/dropped a MAIN object'
+       END AS a7_d40;
+                        a7_d40                        
+------------------------------------------------------
+ PASS:A7_D40_NO_LEAKED_MAIN_COLLATION_AND_PK_SURVIVED
+(1 row)
+
+/* ---- A7_D41..D43: deny-list gap #6 — ownership DDL (DROP OWNED /
+ *      REASSIGN OWNED).  Unlike every other entry these name a ROLE, not an
+ *      object, so the gate has no target to classify and keeps them
+ *      restricted the whole time a branch is active.  Measured live,
+ *      DROP OWNED BY <role> dropped a managed MAIN table out from under the
+ *      running branch.  The role target here is CURRENT_USER (the managed
+ *      fixtures' owner); the gate fires before execution, so nothing is
+ *      actually dropped.
+ * ---- */
+-- (af) DROP OWNED BY CURRENT_USER → 0A000
+DO $$ BEGIN
+  BEGIN
+    DROP OWNED BY CURRENT_USER;
+    RAISE WARNING 'FAIL:A7_D41 — DROP OWNED inside branch did not raise 0A000';
+  EXCEPTION WHEN feature_not_supported THEN
+    IF SQLERRM NOT LIKE '%§A7%' THEN
+      RAISE WARNING 'FAIL:A7_D41 — missing §A7 marker: %', SQLERRM;
+    END IF;
+  WHEN OTHERS THEN
+    RAISE WARNING 'FAIL:A7_D41 — wrong SQLSTATE=%, SQLERRM=%', SQLSTATE, SQLERRM;
+  END;
+END $$;
+SELECT 'PASS:A7_D41_DROP_OWNED_INSIDE_BRANCH_0A000' AS a7_d41
+ WHERE current_branch() = 'br_a7_ddl_inside';
+                   a7_d41                   
+--------------------------------------------
+ PASS:A7_D41_DROP_OWNED_INSIDE_BRANCH_0A000
+(1 row)
+
+-- (ag) REASSIGN OWNED BY CURRENT_USER TO CURRENT_USER → 0A000
+DO $$ BEGIN
+  BEGIN
+    REASSIGN OWNED BY CURRENT_USER TO CURRENT_USER;
+    RAISE WARNING 'FAIL:A7_D42 — REASSIGN OWNED inside branch did not raise 0A000';
+  EXCEPTION WHEN feature_not_supported THEN
+    IF SQLERRM NOT LIKE '%§A7%' THEN
+      RAISE WARNING 'FAIL:A7_D42 — missing §A7 marker: %', SQLERRM;
+    END IF;
+  WHEN OTHERS THEN
+    RAISE WARNING 'FAIL:A7_D42 — wrong SQLSTATE=%, SQLERRM=%', SQLSTATE, SQLERRM;
+  END;
+END $$;
+SELECT 'PASS:A7_D42_REASSIGN_OWNED_INSIDE_BRANCH_0A000' AS a7_d42
+ WHERE current_branch() = 'br_a7_ddl_inside';
+                     a7_d42                     
+------------------------------------------------
+ PASS:A7_D42_REASSIGN_OWNED_INSIDE_BRANCH_0A000
+(1 row)
+
+-- (ah) the managed MAIN tables survived: the blocked ownership DDL did not
+--      drop them (DROP OWNED BY CURRENT_USER would have).
+SELECT CASE
+         WHEN EXISTS (SELECT 1 FROM pg_class WHERE relname = 'a7_users')
+          AND EXISTS (SELECT 1 FROM pg_class WHERE relname = 'a7_collusers')
+        THEN 'PASS:A7_D43_MANAGED_TABLES_SURVIVED_OWNERSHIP_DDL'
+        ELSE 'FAIL:A7_D43 — a blocked ownership DDL dropped a MAIN managed table'
+       END AS a7_d43;
+                      a7_d43                       
+---------------------------------------------------
+ PASS:A7_D43_MANAGED_TABLES_SURVIVED_OWNERSHIP_DDL
+(1 row)
+
+/* ---- A7_D44..D46: deny-list gap #7 — DROP SCHEMA.  A schema is a namespace
+ *      (pg_namespace), not a relation, so the DROP walk's RangeVar probe
+ *      resolved nothing and the class fell through to the deny-list default.
+ *      Measured live, DROP SCHEMA ... CASCADE cascaded into the managed
+ *      fixture a7_sch.t and DROPPED it out from under the branch.  A schema
+ *      name carries no RangeVar, so the name itself is classified: an
+ *      in-scope schema is rejected as a class (with or without CASCADE),
+ *      while an out-of-scope schema still passes through
+ *      ob_utility_targets_out_of_scope.
+ * ---- */
+-- (ai) DROP SCHEMA ... CASCADE → 0A000
+DO $$ BEGIN
+  BEGIN
+    DROP SCHEMA a7_sch CASCADE;
+    RAISE WARNING 'FAIL:A7_D44 — DROP SCHEMA CASCADE inside branch did not raise 0A000';
+  EXCEPTION WHEN feature_not_supported THEN
+    IF SQLERRM NOT LIKE '%§A7%' THEN
+      RAISE WARNING 'FAIL:A7_D44 — missing §A7 marker: %', SQLERRM;
+    END IF;
+  WHEN OTHERS THEN
+    RAISE WARNING 'FAIL:A7_D44 — wrong SQLSTATE=%, SQLERRM=%', SQLSTATE, SQLERRM;
+  END;
+END $$;
+SELECT 'PASS:A7_D44_DROP_SCHEMA_CASCADE_INSIDE_BRANCH_0A000' AS a7_d44
+ WHERE current_branch() = 'br_a7_ddl_inside';
+                       a7_d44                        
+-----------------------------------------------------
+ PASS:A7_D44_DROP_SCHEMA_CASCADE_INSIDE_BRANCH_0A000
+(1 row)
+
+-- (aj) DROP SCHEMA (no CASCADE) → 0A000 (class-level rejection)
+DO $$ BEGIN
+  BEGIN
+    DROP SCHEMA a7_sch;
+    RAISE WARNING 'FAIL:A7_D45 — DROP SCHEMA inside branch did not raise 0A000';
+  EXCEPTION WHEN feature_not_supported THEN
+    IF SQLERRM NOT LIKE '%§A7%' THEN
+      RAISE WARNING 'FAIL:A7_D45 — missing §A7 marker: %', SQLERRM;
+    END IF;
+  WHEN OTHERS THEN
+    RAISE WARNING 'FAIL:A7_D45 — wrong SQLSTATE=%, SQLERRM=%', SQLSTATE, SQLERRM;
+  END;
+END $$;
+SELECT 'PASS:A7_D45_DROP_SCHEMA_INSIDE_BRANCH_0A000' AS a7_d45
+ WHERE current_branch() = 'br_a7_ddl_inside';
+                   a7_d45                    
+---------------------------------------------
+ PASS:A7_D45_DROP_SCHEMA_INSIDE_BRANCH_0A000
+(1 row)
+
+-- (ak) the managed table inside the schema survived both blocked drops.
+SELECT CASE
+         WHEN EXISTS (SELECT 1 FROM pg_class c
+                       JOIN pg_namespace n ON n.oid = c.relnamespace
+                      WHERE n.nspname = 'a7_sch' AND c.relname = 't')
+        THEN 'PASS:A7_D46_MANAGED_TABLE_SURVIVED_DROP_SCHEMA'
+        ELSE 'FAIL:A7_D46 — a blocked DROP SCHEMA dropped the managed table'
+       END AS a7_d46;
+                     a7_d46                     
+------------------------------------------------
+ PASS:A7_D46_MANAGED_TABLE_SURVIVED_DROP_SCHEMA
+(1 row)
+
+/* ---- A7_D47..D49: deny-list probe crash — DROP CAST / DROP TRANSFORM.
+ *      These are code objects (pg_cast / pg_transform), the DROP counterpart
+ *      of the CREATE OPERATOR / AGGREGATE / TEXT SEARCH family the gate leaves
+ *      allowed.  They must NOT reach the DROP walk's rel probe: DROP CAST packs
+ *      its target as a List of two TypeName nodes and DROP TRANSFORM as a
+ *      TypeName plus a language String, so makeRangeVarFromNameList() read a
+ *      TypeName through strVal() and tripped its assertion.  Measured live, the
+ *      backend ABORTED (signal 6) on both.  After the fix they are classified
+ *      out of the rel probe and stay allowed (no crash, no 0A000); the branch
+ *      and the managed fixtures are undisturbed.  (IF EXISTS targets that do
+ *      not exist keep the assertions side-effect-free.)
+ * ---- */
+-- (al) DROP CAST inside branch → allowed (must not abort the backend)
+DO $$ BEGIN
+  BEGIN
+    DROP CAST IF EXISTS (int AS point);
+  EXCEPTION
+    WHEN feature_not_supported THEN
+      RAISE WARNING 'FAIL:A7_D47 — DROP CAST inside branch was rejected: %', SQLERRM;
+    WHEN OTHERS THEN
+      RAISE WARNING 'FAIL:A7_D47 — unexpected error: % (%)', SQLSTATE, SQLERRM;
+  END;
+END $$;
+SELECT 'PASS:A7_D47_DROP_CAST_INSIDE_BRANCH_ALLOWED' AS a7_d47
+ WHERE current_branch() = 'br_a7_ddl_inside';
+                   a7_d47                    
+---------------------------------------------
+ PASS:A7_D47_DROP_CAST_INSIDE_BRANCH_ALLOWED
+(1 row)
+
+-- (am) DROP TRANSFORM inside branch → allowed (must not abort the backend)
+DO $$ BEGIN
+  BEGIN
+    DROP TRANSFORM IF EXISTS FOR int LANGUAGE sql;
+  EXCEPTION
+    WHEN feature_not_supported THEN
+      RAISE WARNING 'FAIL:A7_D48 — DROP TRANSFORM inside branch was rejected: %', SQLERRM;
+    WHEN OTHERS THEN
+      RAISE WARNING 'FAIL:A7_D48 — unexpected error: % (%)', SQLSTATE, SQLERRM;
+  END;
+END $$;
+SELECT 'PASS:A7_D48_DROP_TRANSFORM_INSIDE_BRANCH_ALLOWED' AS a7_d48
+ WHERE current_branch() = 'br_a7_ddl_inside';
+                      a7_d48                      
+--------------------------------------------------
+ PASS:A7_D48_DROP_TRANSFORM_INSIDE_BRANCH_ALLOWED
+(1 row)
+
+-- (an) the branch is still active and a managed fixture survived: the
+--      code-object drops neither aborted the backend nor polluted MAIN.
+SELECT CASE
+         WHEN current_branch() = 'br_a7_ddl_inside'
+          AND EXISTS (SELECT 1 FROM pg_class WHERE relname = 'a7_users')
+        THEN 'PASS:A7_D49_CODE_OBJECT_DROPS_LEFT_BRANCH_AND_MAIN_INTACT'
+        ELSE 'FAIL:A7_D49 — a code-object DROP disturbed the branch or MAIN'
+       END AS a7_d49;
+                          a7_d49                           
+-----------------------------------------------------------
+ PASS:A7_D49_CODE_OBJECT_DROPS_LEFT_BRANCH_AND_MAIN_INTACT
 (1 row)
 
 -- Before discarding, explicitly EXIT the branch (clears both GUC and
@@ -616,9 +1407,15 @@ SELECT CASE WHEN NOT EXISTS (
 /* ---- A7 final tear-down: DROP the two user fixture tables.
  *      This keeps the DB clean for the Z re-entry label counted in
  *      G01_SCOPE_Z_FINAL_SCHEMA_CLEAN_AFTER_ALL_CASES above.
- * ---- */
+ *      The COLLATION fixture (A7_D37..D40) and the schema fixture
+ *      (A7_D44..D46) are torn down here as well so the §A9 registry
+ *      user-table count below is unaffected. */
 DROP TABLE public.a7_orders;
 DROP TABLE public.a7_users;
+DROP TABLE public.a7_collusers;
+DROP COLLATION public.a7_coll;
+DROP TABLE a7_sch.t;
+DROP SCHEMA a7_sch;
 -- ================================================================
 -- §D4 / A9: identity & restore metadata.
 --
@@ -770,7 +1567,7 @@ SELECT CASE
   FROM public.get_branch_identity('br_a9_1');
                        a9_7                        
 ---------------------------------------------------
- PASS:A9_7_REGISTRY_USER_TABLE_COUNT_GE_3 (got=51)
+ PASS:A9_7_REGISTRY_USER_TABLE_COUNT_GE_3 (got=37)
 (1 row)
 
 /* A9_8 ABI compat old branches keep NULL identity columns,

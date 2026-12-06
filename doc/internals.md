@@ -550,11 +550,120 @@ range-table entry that is merely read — the FROM/USING side of `INSERT ...
 SELECT` / `UPDATE ... FROM` / `DELETE ... USING`, or a subquery read source — is
 not a target and is served by the ordinary overlay path (BranchScan injects for
 every read RTE, §2.5), so a managed read source sees this branch's writes; a
-no-PK read source is skipped by BranchScan's own no-PK test and reads MAIN. A
-utility-hook gate intercepts user DDL via a session-private TEMP whitelist. At
+no-PK read source is skipped by BranchScan's own no-PK test and reads MAIN. At
 the very top of the executor intercept `COPY FROM`, `MERGE` and data-modifying
 CTEs raise 0A000; a managed write that reaches `standard_ExecutorRun` without the
 redirect raises 55000 (write-through choke).
+
+**DDL gate (A7, deny-list).** While a branch is active the utility hook rejects
+user DDL that would mutate MAIN out of band with 0A000
+(`feature_not_supported`): `ALTER TABLE`, `CREATE TABLE`, `DROP` / `TRUNCATE` /
+`RENAME`, `CREATE INDEX`, `REINDEX`, `CLUSTER`, `VACUUM`/`ANALYZE`, `CREATE
+RULE`, `CREATE`/`ALTER POLICY`, `CREATE`/`ALTER TYPE`, `CREATE`/`ALTER
+DOMAIN`, `CREATE`/`ALTER SEQUENCE`, `CREATE`/`ALTER STATISTICS`, `CREATE`/`ALTER
+COLLATION`, `DROP SCHEMA`, `DROP OWNED` / `REASSIGN OWNED`, `ALTER ... SET
+SCHEMA` and `ALTER ... OWNER`.
+The gate is a **deny-list**: every non-matched statement is allowed, so any
+statement that leaves a *new persistent MAIN object the branch model forbids*
+must be listed explicitly — otherwise the object survives `discard_branch` and
+the next `create_branch` aborts in its G01 scan (or the object silently drifts
+MAIN). The materialising and object-creating statements therefore join the list:
+
+- `CREATE TABLE AS` / `SELECT ... INTO` / `CREATE MATERIALIZED VIEW`
+  (`T_CreateTableAsStmt`): the query runs against the branch overlay, so the new
+  MAIN relation is populated with branch-private delta rows — a direct isolation
+  leak that survives discard (and its matview then poisons the next G01 scan);
+- `CREATE VIEW` (`T_ViewStmt`) and `CREATE FOREIGN TABLE`
+  (`T_CreateForeignTableStmt`): leave a `relkind` `v` / `f` relation in MAIN
+  that G01 category 7 rejects on the next `create_branch`;
+- `CREATE TRIGGER` (`T_CreateTrigStmt`): G01 category 2 rejects user triggers,
+  and a trigger installed on a managed table would not fire for the redirected
+  branch writes anyway;
+- `CREATE TYPE` in every form — composite (`T_CompositeTypeStmt`), enum
+  (`T_CreateEnumStmt`), range (`T_CreateRangeStmt`) and shell / base
+  (`T_DefineStmt` with `kind == OBJECT_TYPE`, the same node used by `CREATE
+  OPERATOR` / `AGGREGATE` / `COLLATION`, hence the `kind` test), plus `ALTER
+  TYPE ... ADD/RENAME VALUE` (`T_AlterEnumStmt`) and `DROP TYPE`
+  (`T_DropStmt` / `OBJECT_TYPE`): a composite type is a `relkind` `c` `pg_class`
+  entry that G01 category 7 rejects on the next `create_branch`; every other
+  form leaves or mutates a persistent `pg_type` object that survives discard.
+  (`ALTER TYPE ... ADD/DROP ATTRIBUTE` already routes through `T_AlterTableStmt`
+  and `ALTER TYPE ... SET SCHEMA` through `T_AlterObjectSchemaStmt`, both
+  already in the deny-list.);
+- `CREATE SEQUENCE` (`T_CreateSeqStmt`) and `ALTER SEQUENCE`
+  (`T_AlterSeqStmt`): leave / mutate a `relkind` `S` relation in MAIN whose
+  global `nextval` state and options survive `discard_branch` (a `DROP
+  SEQUENCE` is already intercepted as a MAIN-object drop, so the asymmetry was
+  a gap);
+- `CREATE DOMAIN` (`T_CreateDomainStmt`), `ALTER DOMAIN`
+  (`T_AlterDomainStmt`) and `DROP DOMAIN` (`T_DropStmt` / `OBJECT_DOMAIN`): a
+  domain is a persistent `pg_type` object of the same family as enum / range,
+  so creating or mutating it drifts MAIN and survives `discard_branch`, and
+  `DROP DOMAIN` would remove a MAIN type out from under an active branch (the
+  `DROP` walk normalises the `TypeName` object that `DROP TYPE` / `DROP DOMAIN`
+  carry, and both `OBJECT_TYPE` and `OBJECT_DOMAIN` are listed);
+- `CREATE STATISTICS` (`T_CreateStatsStmt`), `ALTER STATISTICS`
+  (`T_AlterStatsStmt`) and `DROP STATISTICS` (`T_DropStmt` /
+  `OBJECT_STATISTIC_EXT`): an extended-statistics object is a persistent
+  `pg_statistic_ext` catalog entry with no `pg_class` row — so G01 does not see
+  it and only the deny-list protects it. `CREATE` leaves a new MAIN object that
+  survives `discard_branch`, `ALTER` retunes a MAIN object in place, and `DROP`
+  would remove a MAIN object out from under an active branch. (`ALTER
+  STATISTICS ... RENAME` / `SET SCHEMA` route through the rename / schema
+  nodes, both already in the deny-list.);
+- `CREATE COLLATION` (`T_DefineStmt` with `kind == OBJECT_COLLATION`), `ALTER
+  COLLATION ... REFRESH VERSION` (`T_AlterCollationStmt`) and `DROP COLLATION`
+  (`T_DropStmt` / `OBJECT_COLLATION`): a collation is a persistent
+  `pg_collation` object that a managed-table column can reference, and the
+  column collation participates in the PK identity the branch stores (G01
+  category 8 rejects a non-deterministic PK collation). `CREATE` leaves a new
+  MAIN object that survives `discard_branch`; `ALTER ... REFRESH VERSION`
+  retunes a MAIN object in place; and `DROP COLLATION ... CASCADE` is the worst
+  of the three — measured live, it cascaded into a managed table and **dropped
+  the PK column** out from under the running branch. (All three share
+  `T_DefineStmt`'s non-`OBJECT_TYPE` kinds with `CREATE OPERATOR` / `AGGREGATE`
+  / `TEXT SEARCH`, which are code objects the gate deliberately still allows —
+  only the `OBJECT_COLLATION` kind is rejected. `ALTER COLLATION ... RENAME` /
+  `OWNER` / `SET SCHEMA` route through the rename / owner / schema nodes, all
+  already in the deny-list.);
+- `DROP OWNED BY <role>` (`T_DropOwnedStmt`) and `REASSIGN OWNED BY <role> TO
+  <role>` (`T_ReassignOwnedStmt`): unlike every other statement here these name
+  a *role*, not an object, so their targets cannot be classified (there is no
+  `RangeVar` to resolve and no schema to test); the gate therefore keeps them
+  restricted for the whole time a branch is active. `DROP OWNED` drops every
+  object owned by the role in the current database — measured live, it dropped a
+  managed table out from under the running branch — and `REASSIGN OWNED`
+  rewrites `pg_class.relowner` in place (the same MAIN catalog mutation that
+  `ALTER ... OWNER TO` is already rejected for). Both survive `discard_branch`
+  and both are exactly the schema/data drift the A7 gate exists to stop.
+- `DROP SCHEMA <name> [CASCADE]` (`T_DropStmt` / `OBJECT_SCHEMA`): unlike the
+  other `DROP` classes the target is a namespace, not a relation, so the
+  `RangeVar` probe the other drops use resolves nothing and the class fell
+  through to the deny-list's `default` (measured live: `DROP SCHEMA ... CASCADE`
+  removed a managed table out from under the running branch). A schema name is
+  therefore classified directly — an in-scope schema is rejected as a class, and
+  an out-of-scope one (`pg_catalog`, the extension's own schema, …) is still let
+  through by `ob_utility_targets_out_of_scope`. `CREATE SCHEMA` stays allowed:
+  an empty new namespace drifts no managed table and pollutes nothing (an inline
+  `CREATE SCHEMA ... <elements>` is rewritten by the parser into separate,
+  individually gated statements).
+
+Each is blocked only when its target is **in scope**; the session-private TEMP
+variants (`CREATE TEMP TABLE AS`, `CREATE TEMP TABLE`, `CREATE TEMP SEQUENCE`,
+…) stay allowed through `ob_utility_targets_out_of_scope` (§6.2 "Temp-table
+whitelist").
+
+A `DROP` of a **code object** must never reach that rel probe either. `DROP
+CAST` / `DROP TRANSFORM` (`OBJECT_CAST` / `OBJECT_TRANSFORM`) pack their target
+as a `List` of two `TypeName` nodes (CAST) or a `TypeName` plus a language
+`String` (TRANSFORM) — not the name-list (`List` of `String`) the walk assumes.
+Feeding that element to `makeRangeVarFromNameList()` read a `TypeName` through
+`strVal()` and tripped its assertion; measured live, the backend **aborted**
+(signal 6) on both. They are `pg_cast` / `pg_transform` code objects that never
+name a managed relation, so both the probe and the gate classify them explicitly
+out of the rel probe and let them fall through to the deny-list `default` —
+allowed, like the rest of the code-object family (`DROP FUNCTION` / `OPERATOR` /
+`CONVERSION`).
 
 **Row-locking clause gate.** A `SELECT ... FOR UPDATE/SHARE` over a
 branch-managed relation raises 0A000: the planner emits a `PlanRowMark`
