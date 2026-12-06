@@ -1,9 +1,9 @@
 # T8 L2 pgbench Concurrency Stress Fixture (non-gating, for manual debugging)
 
-> R7 constraint restated: correctness first, performance second. **This L2 fixture is not a `make installcheck` gate** (gates = L1 16/16 isolation specs + L3 32/32 pg_regress), and only needs to be run manually in the following scenarios:
+> R7 constraint restated: correctness first, performance second. **This L2 fixture is not a `make installcheck` gate** (gates = L1 17/17 isolation specs + L3 32/32 pg_regress), and only needs to be run manually in the following scenarios:
 > - When you want to stress-test the FR2 lock protocol under high concurrency (high-frequency CAS winner/loser)
 > - When you want to probabilistically trigger the NOTIFY path (stable long-lived LISTEN)
-> - When you want to reproduce an edge-case race that the L1 16 specs cannot cover
+> - When you want to reproduce an edge-case race that the L1 17 specs cannot cover
 
 ---
 
@@ -233,11 +233,11 @@ Meeting all 4 of the following counts as passing (**none of them is a tps thresh
 ## Relationship diagram with the L1 / L3 gates
 
 ```
-[L1 pg_isolation 16 specs] — "all concurrent critical topologies precisely scheduled"
+[L1 pg_isolation 17 specs] — "all concurrent critical topologies precisely scheduled"
          │  (FR2/FR3/FR4/FR5/FR6 semantic verify one by one)
          ▼
 [L3 pg_regress 32 suites] — "functionality outside L1 + FR4 LISTEN single-connection path"
-         │  (this extension's default make installcheck gate = L1 + L3 totaling 48/48 zero-diff 2×)
+         │  (this extension's default make installcheck gate = L1 + L3 totaling 49/49 zero-diff 2×)
          ▼
 [L2 pgbench (this directory, manual)] — "correctness backstop sanity check under high-concurrency real load"
          │  (NOT a gate. For performance exploration / triggering edge races not covered by L1/L3)

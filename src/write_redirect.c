@@ -1796,7 +1796,36 @@ overlay_executor_run_intercept(QueryDesc *queryDesc,
 
 			if (dml_split && dirty_ctx)
 				ob_throttled_allow_kickout = true;
-			thr_ok = ob_invalidate_check_throttled(dml_split && dirty_ctx);
+			/* Mark this as the statement-driver throttled() call: it is
+			 * the ONE call made by the top-level ExecutorRun intercept
+			 * (not a planner/relcache/utility observer), so the R19
+			 * snapshot-TTL kickout is allowed to run here.  A nested
+			 * observer inside the same statement (planner hook,
+			 * BeginCustomScan, ...) keeps this false and defers, so a
+			 * DML statement's opted-in ERROR split above is never
+			 * pre-empted by a soft NOTICE kickout.  See §3.5. */
+			{
+				extern bool ob_wr_stmt_driver;
+				bool		saved_driver = ob_wr_stmt_driver;
+				bool		is_stmt_driver;
+
+				/* Only a genuinely top-level statement's ExecutorRun is
+				 * the "statement driver" allowed to perform the R19
+				 * snapshot-TTL kickout.  Our own internal SPI helper
+				 * queries (the const-probe PK serialization run during
+				 * planning, branch-scan MAIN reads, delta reads/writes,
+				 * the throttled() heavy-check re-read) execute their own
+				 * ExecutorRun as well — often BEFORE the real top-level
+				 * DML's ExecutorRun — and must be treated as observers,
+				 * or their soft NOTICE kickout would pre-empt the DML's
+				 * hard ERROR split.  See §3.5. */
+				is_stmt_driver = !ob_in_spi_helper &&
+								 !overlay_in_overlay_helper() &&
+								 !overlay_in_write_redirect();
+				ob_wr_stmt_driver = is_stmt_driver;
+				thr_ok = ob_invalidate_check_throttled(dml_split && dirty_ctx);
+				ob_wr_stmt_driver = saved_driver;
+			}
 			ob_throttled_allow_kickout = saved_allow;
 			if (!thr_ok || queryDesc->planstate == NULL)
 				return false;

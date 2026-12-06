@@ -137,6 +137,10 @@ ob_spi_exec_params(const char *sql, bool read_only, uint64 tcount,
 {
 	SPIPlanPtr	plan;
 	int			cret;
+	int			eret;
+	bool		saved_helper = ob_in_spi_helper;
+
+	ob_in_spi_helper = true;
 
 	cret = SPI_connect();
 	if (cret != SPI_OK_CONNECT)
@@ -144,7 +148,9 @@ ob_spi_exec_params(const char *sql, bool read_only, uint64 tcount,
 
 	plan = ob_plancache_get(sql, nargs, argtypes);
 
-	return SPI_execute_plan(plan, values, nulls, read_only, (long) tcount);
+	eret = SPI_execute_plan(plan, values, nulls, read_only, (long) tcount);
+	ob_in_spi_helper = saved_helper;
+	return eret;
 }
 
 /*
@@ -158,11 +164,15 @@ ob_spi_one_shot(const char *sql, bool read_only, uint64 tcount)
 {
 	int			cret;
 	int			eret;
+	bool		saved_helper = ob_in_spi_helper;
+
+	ob_in_spi_helper = true;
 
 	cret = SPI_connect();
 	if (cret != SPI_OK_CONNECT)
 		elog(ERROR, "overlay_branch: SPI_connect failed: %d", cret);
 
 	eret = SPI_execute(sql, read_only, tcount);
+	ob_in_spi_helper = saved_helper;
 	return eret;
 }

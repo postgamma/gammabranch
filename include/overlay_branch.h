@@ -277,6 +277,7 @@ extern bool	ob_apply_batch;						/* apply replays deltas per (relid, op) */
 extern bool	ob_use_shared_mem_pin_table;		/* optional: shmem pin tracking */
 extern bool	ob_in_snapshot_mode_helper;		/* internal: PushActiveSnapshot guard */
 extern int	ob_snapshot_max_hold_minutes;		/* R19 RESTRICTED: snapshot mode max minutes */
+extern bool	ob_snapshot_horizon_pin;			/* SNAPSHOT: pin cluster MVCC horizon via a repl slot */
 extern int	ob_delta_size_warn_rows;			/* delta rows above which the write path warns (0 = off) */
 extern int	ob_delta_size_check_interval;		/* check delta size once every N delta writes */
 
@@ -289,8 +290,10 @@ extern int	ob_delta_size_check_interval;		/* check delta size once every N delta
 extern bool ob_in_apply_operation;
 extern bool ob_in_guc_setconfig;
 extern bool ob_in_invalidation_check;
-extern bool ob_in_planner_hook;  /* set = throttled SPI running, depth-1 guard. */
+extern bool ob_in_planner_hook;  /* set while the planner hook runs is_active(). */
 extern bool ob_throttled_allow_kickout;  /* only ExecutorRun WR dml_split entry sets true = do cleanup. */
+extern bool ob_wr_stmt_driver;  /* set ONLY around an ExecutorRun intercept's own throttled() call when this run is the top-level statement driver (R19 TTL kickout allowed). */
+extern bool ob_in_spi_helper;  /* set around every internal ob_spi_* execution: our own SPI queries are NEVER the statement driver. */
 
 /* ----------
  * Global branch context (for the current session)

@@ -97,10 +97,10 @@ performance notes and the key invariants — see
 ```
 gammabranch/
 ├── include/          # C headers
-├── src/              # C sources (6 files)
+├── src/              # C sources (7 files)
 ├── test/
 │   ├── regress/      # L3 pg_regress (32 suites)
-│   ├── isolation/    # L1 pg_isolation_regress (16 specs)
+│   ├── isolation/    # L1 pg_isolation_regress (17 specs)
 │   └── bench/        # L2 pgbench stress harness
 ├── doc/              # Design and example documents
 ├── overlay_branch--0.1.sql

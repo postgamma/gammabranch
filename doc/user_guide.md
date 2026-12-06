@@ -28,6 +28,8 @@
   - [3.2 Live Semantics: Observing Main Changes](#32-live-semantics-observing-main-changes)
   - [3.3 Perception Differences Under the Same MAIN Change](#33-perception-differences-under-the-same-main-change)
   - [3.4 Self-Written Deltas Are Always Visible in a Branch (Both Semantics Agree)](#34-self-written-deltas-are-always-visible-in-a-branch-both-semantics-agree)
+  - [3.5 Snapshot Freeze Survives a Concurrent VACUUM](#35-snapshot-freeze-survives-a-concurrent-vacuum)
+  - [3.6 Snapshot TTL Forcibly Exits the Session (Read-Only Included)](#36-snapshot-ttl-forcibly-exits-the-session-read-only-included)
 - [4. apply_branch() — Merge the Branch Delta into Main](#4-apply_branch--merge-the-branch-delta-into-main)
   - [4.1 APPLY Success Path](#41-apply-success-path)
   - [4.2 APPLY Conflict Path](#42-apply-conflict-path)
@@ -565,6 +567,57 @@ SELECT * FROM products ORDER BY id;
 -- 3|C|20       (MAIN frozen)
 -- 99|Mine|1    (own delta)
 ```
+
+### 3.5 Snapshot Freeze Survives a Concurrent VACUUM
+
+The frozen MAIN view is protected by a **session-scoped replication slot** that
+pins the cluster MVCC horizon (internals §3.9), so another session's `VACUUM`
+cannot reclaim the MAIN row versions the view still needs. Without the pin,
+`VACUUM` would prune the dead pre-snapshot tuples and mark the page all-visible,
+and the next heap scan would take the all-visible shortcut and silently return
+the **new** MAIN rows.
+
+```sql
+-- s1: snapshot session
+SELECT use_branch('b_snap', 'snapshot');
+SELECT * FROM products ORDER BY id;          -- frozen MAIN baseline
+
+-- s2: rewrite MAIN and vacuum it
+SELECT use_branch(NULL);
+UPDATE products SET price = -1;              -- rewrite every row
+VACUUM products;
+
+-- s1 again: the freeze still holds
+SELECT * FROM products ORDER BY id;          -- SAME values as before; VACUUM did not disturb it
+```
+
+Pinning is on by default (`overlay_branch.snapshot_horizon_pin`, `bool`,
+`PGC_SUSET`). It needs `wal_level >= replica` and `max_replication_slots > 0`;
+if the slot cannot be created the session degrades to unpinned best-effort reads
+with a one-shot WARNING. While any session is pinned, `VACUUM` cannot advance
+`OldestXmin` past the frozen `xmin`, so dead tuples accumulate cluster-wide —
+the price of a session-level freeze, bounded by the TTL below. Disable the GUC
+to opt out.
+
+### 3.6 Snapshot TTL Forcibly Exits the Session (Read-Only Included)
+
+A snapshot may not be held forever. Once
+`overlay_branch.snapshot_max_hold_minutes` (default 10 minutes, `PGC_POSTMASTER`)
+elapses, the session is forcibly reverted to MAIN on its **next statement** —
+including a session that only ever issues `SELECT`s. A reader has no later write
+to trigger the check, so the TTL is caught on the next scan/rescan; the expired
+kickout unpins the frozen snapshot and releases the horizon pin.
+
+```sql
+SET overlay_branch._debug_snapshot_ttl_seconds = 2;   -- test-only, second granularity
+SELECT use_branch('b_snap', 'snapshot');
+SELECT pg_sleep(3);                                    -- exceed the cap as a pure reader
+SELECT current_branch();                               -- NULL: forced back to MAIN
+RESET overlay_branch._debug_snapshot_ttl_seconds;
+```
+
+A write attempted after expiry is rejected the same way (the attempt never
+reaches the delta), so an expired branch cannot silently pollute MAIN.
 
 ---
 

@@ -10,10 +10,12 @@
 #include "postgres.h"
 
 #include "overlay_branch.h"
+#include "snapshot_pin.h"
 
 #include "access/heapam.h"
 #include "access/htup_details.h"
 #include "access/table.h"
+#include "access/transam.h"
 #include "catalog/indexing.h"
 #include "catalog/namespace.h"
 #include "catalog/pg_authid.h"
@@ -447,13 +449,18 @@ ob_check_branch_scope(void)
  *   • REUSE:  ob_install_snapshot_for_mode when the SAME branch_id is
  *             re-entered (hash hit → just copy pointer, no re-capture).
  *   • DELETE: (a) apply_branch / discard_branch on that bid, OR
- *             (b) _PG_fini (extension unload).  pfree the snapshot AND remove
- *             the hash entry.  Idempotent.
+ *             (b) backend exit (the hash lives in TopMemoryContext, freed
+ *             wholesale).  apply/discard pfree the snapshot AND remove the
+ *             hash entry; both are idempotent.
  *   • The ctx->snapshot_registered flag is a local-per-ctx "soft ownership"
  *     bit: it means CurrentBranchContext holds a REFERENCE count pin on
  *     the global cached snapshot, so ensure_unregister MUST NOT pfree the
  *     snapshot pointer (that's owned by the hash).  It only clears ctx's
  *     reference.  The hash owns the underlying allocation.
+ *   • The refcnt is ALSO the trigger for the replication-slot MVCC horizon
+ *     pin (ob_snapshot_pin_sync, doc/internals.md §3.9): every pin/unpin/
+ *     remove refreshes the session's slot xmin to the minimum xmin across
+ *     entries with refcnt > 0.
  * ==================================================================== */
 
 typedef struct OBSnapshotHashKey
@@ -542,6 +549,8 @@ ob_snapshot_cache_unpin(int32 bid)
 }
 
 /* Delete-and-pfree for this bid (apply / discard). Safe if missing. */
+static void ob_snapshot_pin_sync(void);
+
 static void
 ob_snapshot_cache_remove(int32 bid)
 {
@@ -553,6 +562,43 @@ ob_snapshot_cache_remove(int32 bid)
 											&bid, HASH_REMOVE, NULL);
 	if (ent && ent->frozen)
 		pfree(ent->frozen);
+	ob_snapshot_pin_sync();
+}
+
+/* ============ SNAPSHOT MVCC horizon pin sync (doc/internals.md §3.9) ======
+ * Recompute this session's replication-slot pin from the live snapshot
+ * cache: the minimum xmin across entries with refcnt > 0 (i.e. snapshots a
+ * BranchContext is actively reading).  Called after any pin/unpin/remove so
+ * the cluster horizon tracks exactly the actively-held frozen views.  When
+ * no entry is pinned the slot is dropped and the horizon is released.
+ * ==================================================================== */
+static void
+ob_snapshot_pin_sync(void)
+{
+	HASH_SEQ_STATUS		scan;
+	OBSnapshotHashEnt  *ent;
+	TransactionId		minxmin = InvalidTransactionId;
+
+	if (!ob_snapshot_horizon_pin || ob_snapshot_cache == NULL)
+	{
+		ob_snapshot_pin_clear();
+		return;
+	}
+
+	hash_seq_init(&scan, ob_snapshot_cache);
+	while ((ent = (OBSnapshotHashEnt *) hash_seq_search(&scan)) != NULL)
+	{
+		if (ent->refcnt > 0 && ent->frozen != NULL &&
+			TransactionIdIsNormal(ent->frozen->xmin) &&
+			(!TransactionIdIsValid(minxmin) ||
+			 TransactionIdPrecedes(ent->frozen->xmin, minxmin)))
+			minxmin = ent->frozen->xmin;
+	}
+
+	if (TransactionIdIsValid(minxmin))
+		ob_snapshot_pin_set(minxmin);
+	else
+		ob_snapshot_pin_clear();
 }
 
 /* ============ I8.2: session-local per-bid mode cache ============
@@ -1420,6 +1466,8 @@ ob_ensure_unregister_snapshot(BranchContext *ctx)
 		elog(DEBUG2, "overlay_branch: unregistered MAIN snapshot ref (unpin bid=%d)",
 			 (int) saved_bid);
 	}
+	/* Refcnt changed: refresh the replication-slot horizon pin (§3.9). */
+	ob_snapshot_pin_sync();
 }
 
 
@@ -1490,6 +1538,7 @@ ob_install_snapshot_for_mode(BranchContext *ctx, const char *mode)
 			ctx->branch_main_snapshot = existing;
 			ctx->snapshot_registered = true;
 			ob_snapshot_cache_pin(ctx->branch_id);
+			ob_snapshot_pin_sync();
 			elog(DEBUG1, "overlay_branch: snapshot REUSE (cache hit bid=%d) xmin=%u",
 				 (int) ctx->branch_id, (uint32) existing->xmin);
 			return;
@@ -1562,6 +1611,7 @@ ob_install_snapshot_for_mode(BranchContext *ctx, const char *mode)
 			ctx->branch_main_snapshot = copied;
 			ctx->snapshot_registered = true;
 			ob_snapshot_cache_pin(ctx->branch_id);
+			ob_snapshot_pin_sync();
 			elog(DEBUG1, "overlay_branch: snapshot FIRST CAPTURE (bid=%d) xmin=%u",
 				 (int) ctx->branch_id, (uint32) copied->xmin);
 		}
@@ -2261,6 +2311,22 @@ snapshot_ttl_kickout:
 			 * ExecutorRun hook, which sets ob_throttled_allow_kickout
 			 * when it calls throttled with dml_split already decided).
 			 *
+			 * EXCEPTION — the R19 snapshot TTL kickout (ttl_expired)
+			 * is a purely LOCAL decision (no other session raced us,
+			 * no observer/ordering hazard exists).  It therefore
+			 * bypasses the opt-in gate, but ONLY for the ONE call made
+			 * by the top-level write-redirect ExecutorRun intercept
+			 * (ob_wr_stmt_driver): that call is the statement driver,
+			 * so a read-only session whose frozen snapshot expired MUST
+			 * be reverted to MAIN right there (it has no later
+			 * executor-phase opted-in check).  Every other ttl_expired
+			 * caller — a DML statement's planner / rel_ok / ddl_ok /
+			 * BeginCustomScan observer call (ob_wr_stmt_driver == false)
+			 * — MUST still defer, otherwise it would emit the soft
+			 * NOTICE kickout BEFORE the real ModifyTable ExecutorRun's
+			 * opted-in call and swallow the DML ERROR split (exactly the
+			 * ordering race the gate exists to prevent).  See §3.5.
+			 *
 			 * Rationale — ordering race resolved by this gate:
 			 *
 			 * Consider an UPDATE statement against a user table whose
@@ -2305,8 +2371,9 @@ snapshot_ttl_kickout:
 			 * still kick the user off the branch for UX (user
 			 * explicitly said "check NOW").  That call site is opted
 			 * in by wrapping its throttled(false) call in allow_
-			 * kickout=true.  See overlay_branch.c L1000. */
-			if (!ob_throttled_allow_kickout)
+			 * kickout=true (see overlay_branch_force_invalidation_check). */
+			if (!ob_throttled_allow_kickout &&
+				!(ttl_expired && ob_wr_stmt_driver))
 			{
 				result = false;
 				kicked_out = false;
@@ -2321,11 +2388,13 @@ snapshot_ttl_kickout:
 									  local_is_discarded ? "discarded by another session"
 														 : "invalidated by another session";
 
-			/* Planner-hook suppression (kept as dead-code but safe:
-			 * ob_in_planner_hook implies allow_kickout is NOT set,
-			 * so we bailed above.  Retained so future reordering of
-			 * the code cannot accidentally expose the cleanup to
-			 * planner paths even if someone removes the flag. */
+			/* Planner-hook suppression (defensive).  With the gate
+			 * above, the only way to reach here is (a) an opted-in
+			 * ExecutorRun call, or (b) the R19 TTL kickout on the
+			 * statement-driver call — neither of which runs inside the
+			 * planner.  This stays as a belt-and-braces guard so a future
+			 * reordering of the code above can never expose the
+			 * destructive cleanup to a planner path.  See §3.5. */
 			if (ob_in_planner_hook)
 			{
 				result = false;

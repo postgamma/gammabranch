@@ -108,10 +108,12 @@ INSERT is additionally returned.
 - **Live** (default): Read Committed MAIN + overlay — the branch sees the latest
   MAIN unless it modified the row itself. A workspace, not a strict fork.
 - **Snapshot**: freezes the MAIN read view on entry; later MAIN writes are
-  invisible while the delta stays latest-committed. Bounded by
-  `overlay_branch.snapshot_max_hold_minutes`; on timeout the session is forcibly
-  exited so
-  long-lived snapshotters cannot pin the MVCC horizon.
+  invisible while the delta stays latest-committed. The freeze is backed by a
+  session-scoped replication slot that pins the cluster MVCC horizon (§3.9), so a
+  concurrent `VACUUM` cannot reclaim the MAIN row versions the view still needs.
+  Bounded by `overlay_branch.snapshot_max_hold_minutes`; on timeout the session is
+  forcibly exited (read-only sessions included — see §3.5) so long-lived
+  snapshotters cannot pin the MVCC horizon indefinitely.
 
 ### 1.3 Apply semantics & conflict detection
 
@@ -939,7 +941,16 @@ mode on timeout.
 The forced exit is a *local* kickout (no SPI round-trip), so its diagnostic names
 the TTL reason (hint `snapshot_max_hold_minutes (R19 TTL)`) rather than the
 generic "invalidated by another session" text, and clears the guard flag before
-the `ereport`. `snapshot_max_hold_minutes` is `PGC_POSTMASTER` with a one-minute
+the `ereport`. The TTL is a **local, self-incurred** reason, so it is the one
+kickout that does **not** require the DML opt-in (`ob_throttled_allow_kickout`,
+§3.8 item 5): a read-only session whose snapshot has expired reverts to MAIN on
+its next scan/rescan (`overlay_branch_is_active()`), not only on its next write.
+The DML opt-in still gates every *cross-session* observer suppression, so the
+rule "never widen the throttle kickout opt-in beyond DML CmdTypes" holds. (Under
+the planner hook the kickout is deferred to the executor phase by the
+`ob_in_planner_hook` suppression gate.) The kickout unpins the frozen snapshot,
+which — through §3.9 — releases the session's horizon pin.
+`snapshot_max_hold_minutes` is `PGC_POSTMASTER` with a one-minute
 floor, so `overlay_branch._debug_snapshot_ttl_seconds` (`int`, `PGC_SUSET`,
 default -1, seconds) overrides the cap at second granularity to make the kickout
 reachable in a regression test (-1 honours the production cap). Both are
@@ -990,8 +1001,8 @@ the delta untouched, so the user can retry.
 7. GUC check/assign split: the check hook is side-effect-free read-only
    validation; the assign hook acts and never raises ERROR.
 8. Single idempotent cleanup path; recursion guards balanced under `PG_TRY`/
-   `PG_FINALLY`; C90 top-declaration is a hard build requirement. The seven
-   bypass-stack flags (`ob_in_*` / the opt-in bool) are saved and restored as a
+   `PG_FINALLY`; C90 top-declaration is a hard build requirement. The nine
+   bypass-stack flags (`ob_in_*` / the opt-in bools) are saved and restored as a
    block on the same subxact save/restore as the executor-context stack, so an
    error that longjmps past a matching `overlay_*_exit()` cannot leave a flag
    stuck true for the rest of the session (a stuck flag silently disables the
@@ -1008,6 +1019,59 @@ resolves for a legacy `unknown` literal) and the extended
 `mode` ∈ `{'live', 'snapshot'}` (the two-argument form has no SQL `DEFAULT`, so
 the one-argument call resolves uniquely), and a `NULL`/empty branch name exits
 branch mode.
+
+### 3.9 SNAPSHOT horizon pinning (replication-slot backed)
+
+A frozen snapshot reads MAIN through its captured `xmin`. For the frozen view to
+stay correct the cluster MVCC horizon (`OldestXmin` = `data_oldest_nonremovable`
+from `ComputeXidHorizons`) must not advance past that `xmin`; otherwise a
+concurrent `VACUUM` reclaims the very row versions the view must still see —
+and, worse, marks the page `PD_ALL_VISIBLE`, so the heap scan's all-visible
+shortcut (`PageIsAllVisible(page) && !snapshot->takenDuringRecovery`) skips the
+`xmin` visibility check and returns the **new** MAIN tuple. A locally held
+`Snapshot` cannot prevent this: its pseudo-registration never enters
+`RegisteredSnapshots`, so `MyProc->xmin` — the only per-backend value
+`ComputeXidHorizons` aggregates — is cleared at every transaction end and is
+ignored while the session is idle. The only extension-reachable cluster-wide
+lever is the **replication-slot xmin**: `ReplicationSlotsComputeRequiredXmin()`
+aggregates each in-use slot's `effective_xmin` into
+`procArray->replication_slot_xmin`, which `ComputeXidHorizons` folds into the
+horizon (`TransactionIdOlder`).
+
+Design:
+
+- **Slot.** One physical replication slot per backend, named `ob_snap_<pid>`,
+  `RS_PERSISTENT`, created/updated by `src/snapshot_pin.c`. Physical
+  (`db_specific=false`) slots are never horizon-invalidated (`slot.c`:
+  `RS_INVAL_HORIZON` skips non-logical slots) and need no WAL reservation
+  (`restart_lsn` stays invalid, so `max_slot_wal_keep_size` cannot invalidate
+  them). Persistent — not temporary — is required because a top-level `ERROR`
+  runs `ReplicationSlotRelease()` + a temporary-only `ReplicationSlotCleanup()`;
+  a *released persistent* slot keeps its `effective_xmin`
+  (`ReplicationSlotRelease` clears it only when `data.xmin` is invalid), so the
+  pin survives ordinary errors.
+- **Pin value.** `effective_xmin = data.xmin` = the minimum `xmin` across the
+  session's snapshot-cache entries whose `refcnt > 0` (i.e. actively in branch
+  mode). It is written while the slot is acquired and then released;
+  `ReplicationSlotsComputeRequiredXmin(false)` republishes the horizon. Tying the
+  pin to `refcnt` (not to cache-entry lifetime) means an exited/idle session
+  releases it, so the horizon is held only while a snapshot is actively read.
+- **Failure mode.** `CheckSlotRequirements()` needs `max_replication_slots > 0`
+  and `wal_level >= replica`. If the slot cannot be created the session degrades
+  to best-effort (unpinned) reads with a one-shot WARNING — `use_branch` never
+  errors because of pinning.
+- **Release.** Dropped when the pin set empties (local exit / TTL kickout /
+  apply / discard) and unconditionally by a `before_shmem_exit` callback, so a
+  cleanly-exiting backend leaves no slot. A crashed backend can strand an
+  `ob_snap_<pid>` slot past restart; the next snapshot-mode entry reaps any
+  `ob_snap_*` slot whose encoded pid is not a live backend, and a same-pid
+  leftover is dropped and recreated. (PID reuse is the only residual orphan case.)
+- **GUC.** `overlay_branch.snapshot_horizon_pin` (`bool`, default `on`,
+  `PGC_SUSET`) disables the mechanism, restoring the unpinned best-effort
+  behaviour (and the §1.2 caveat) for deployments that cannot afford a slot.
+- **Cost.** While pinned, `VACUUM` cannot advance `OldestXmin` past the frozen
+  `xmin`, so dead tuples on **every** table accumulate cluster-wide — the price of
+  a session-level MVCC freeze, bounded by the TTL (§3.5).
 
 ---
 
@@ -1125,11 +1189,15 @@ pinned).
   fragility; a broken anchor is reported at apply time as 0A000 while the read
   side may silently drop the delta. Lifetimes are short, blast radius is
   `lifetime × table write rate`, and there is no cluster-level side effect.
-- **Approach B — persistent replication slot (not implemented).** A slot holding
-  the branch-creation horizon would pin old tuples into `OldestXmin` at the cost
-  of cluster-wide VACUUM suppression (bloat) and HOT invalidation. **Explicitly
-  not implemented** — no switch, no code path; if added it must be an independent
-  GUC with a max-hold TTL auto-release.
+- **Approach B — persistent replication slot (not used for keyless anchors).** A
+  slot holding the branch-creation horizon would pin old tuples into `OldestXmin`
+  at the cost of cluster-wide VACUUM suppression (bloat) and HOT invalidation.
+  This is **deliberately not wired to keyless anchors** — no keyless switch, no
+  keyless code path (`overlay_branch.keyless_tables` does not affect retention).
+  The same primitive *is* used, under an independent GUC with a max-hold TTL
+  auto-release (`overlay_branch.snapshot_horizon_pin` +
+  `snapshot_max_hold_minutes`), for **snapshot-mode horizon pinning only** — see
+  §3.9.
 
 ### 4.7 Scope
 

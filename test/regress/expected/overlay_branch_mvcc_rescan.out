@@ -327,6 +327,12 @@ SHOW overlay_branch.use_shared_mem_pin_table;  -- expect: off
  off
 (1 row)
 
+SHOW overlay_branch.snapshot_horizon_pin;      -- expect: on
+ overlay_branch.snapshot_horizon_pin 
+-------------------------------------
+ on
+(1 row)
+
 SHOW overlay_branch._debug_apply_sleep_sec;    -- expect: 0
  overlay_branch._debug_apply_sleep_sec 
 ---------------------------------------

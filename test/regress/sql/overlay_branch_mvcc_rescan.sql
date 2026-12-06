@@ -269,6 +269,7 @@ SELECT 'PASS:P0_FR6_RESCAN_FRESH_OK' AS section_p_status;
 /* -------- Q-0: FR7 Cancelled GUC ABI — defaults unchanged, names exist -------- */
 SHOW overlay_branch.apply_strict_pins;   -- expect: on
 SHOW overlay_branch.use_shared_mem_pin_table;  -- expect: off
+SHOW overlay_branch.snapshot_horizon_pin;      -- expect: on
 SHOW overlay_branch._debug_apply_sleep_sec;    -- expect: 0
 SHOW overlay_branch._debug_invalidation_counter_throttle_override;  -- expect: -1
 

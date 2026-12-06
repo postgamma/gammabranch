@@ -1,0 +1,41 @@
+Parsed test spec with 3 sessions
+
+starting permutation: ctrl_setup s1_use s1_r1 s2_update_main s2_vacuum s1_r2 s1_exit
+ctrl: WARNING:  there is no transaction in progress
+step ctrl_setup: 
+    SELECT overlay_branch.create_branch('bv_vac');
+    COMMIT;
+
+create_branch
+-------------
+           33
+(1 row)
+
+step s1_use: SELECT overlay_branch.use_branch('bv_vac', 'snapshot');
+use_branch
+----------
+          
+(1 row)
+
+step s1_r1: SELECT count(*) AS c, md5(string_agg(v, ',' ORDER BY id)) AS sig
+                    FROM public.t8_vac;
+ c|sig                             
+--+--------------------------------
+20|3acee63c541f2df88da99b72f289cae4
+(1 row)
+
+step s2_update_main: UPDATE public.t8_vac SET v = 'changed';
+step s2_vacuum: VACUUM public.t8_vac;
+step s1_r2: SELECT count(*) AS c, md5(string_agg(v, ',' ORDER BY id)) AS sig
+                    FROM public.t8_vac;
+ c|sig                             
+--+--------------------------------
+20|3acee63c541f2df88da99b72f289cae4
+(1 row)
+
+step s1_exit: SELECT overlay_branch.use_branch(NULL);
+use_branch
+----------
+          
+(1 row)
+

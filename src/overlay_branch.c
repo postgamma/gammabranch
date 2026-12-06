@@ -24,6 +24,7 @@
 
 #include "overlay_branch.h"
 #include "branch_scan.h"
+#include "snapshot_pin.h"
 
 #include "access/heapam.h"
 #include "access/htup_details.h"
@@ -163,6 +164,8 @@ bool		ob_in_guc_setconfig = false;		/* extern: branch_lifecycle.c writes */
 bool		ob_in_invalidation_check = false;	/* extern: branch_lifecycle.c throttled() */
 bool		ob_in_planner_hook = false;		/* extern: branch_scan planner_hook wrap */
 bool		ob_throttled_allow_kickout = false;	/* extern: only WR ExecutorRun allows cleanup */
+bool		ob_wr_stmt_driver = false;	/* extern: only WR ExecutorRun's own throttled() call is the statement driver */
+bool		ob_in_spi_helper = false;	/* extern: set around every internal ob_spi_* execution */
 static bool ob_in_overlay_helper = false;
 static bool ob_in_write_redirect = false;
 
@@ -177,7 +180,7 @@ static bool ob_in_write_redirect = false;
  *
  * Order is fixed and shared by ob_guards_save() / ob_guards_restore().
  */
-#define OB_GUARD_COUNT	7
+#define OB_GUARD_COUNT	9
 static bool	ob_subxact_saved_guards[OB_SUBXACT_MAX_LEVEL][OB_GUARD_COUNT];
 
 static void
@@ -188,8 +191,10 @@ ob_guards_save(bool *dst)
 	dst[2] = ob_in_invalidation_check;
 	dst[3] = ob_in_planner_hook;
 	dst[4] = ob_throttled_allow_kickout;
-	dst[5] = ob_in_overlay_helper;
-	dst[6] = ob_in_write_redirect;
+	dst[5] = ob_wr_stmt_driver;
+	dst[6] = ob_in_overlay_helper;
+	dst[7] = ob_in_write_redirect;
+	dst[8] = ob_in_spi_helper;
 }
 
 static void
@@ -200,8 +205,10 @@ ob_guards_restore(const bool *src)
 	ob_in_invalidation_check = src[2];
 	ob_in_planner_hook = src[3];
 	ob_throttled_allow_kickout = src[4];
-	ob_in_overlay_helper = src[5];
-	ob_in_write_redirect = src[6];
+	ob_wr_stmt_driver = src[5];
+	ob_in_overlay_helper = src[6];
+	ob_in_write_redirect = src[7];
+	ob_in_spi_helper = src[8];
 }
 
 static void
@@ -212,8 +219,10 @@ ob_guards_clear(void)
 	ob_in_invalidation_check = false;
 	ob_in_planner_hook = false;
 	ob_throttled_allow_kickout = false;
+	ob_wr_stmt_driver = false;
 	ob_in_overlay_helper = false;
 	ob_in_write_redirect = false;
+	ob_in_spi_helper = false;
 }
 
 static void
@@ -664,6 +673,18 @@ _PG_init(void)
 							NULL,
 							NULL,
 							NULL);
+
+	/* -------- SNAPSHOT-mode MVCC horizon pin (replication-slot backed) -------- */
+	DefineCustomBoolVariable("overlay_branch.snapshot_horizon_pin",
+							 "Pin the cluster MVCC horizon for SNAPSHOT-mode branches via a per-session replication slot.",
+							 "When on (default), entering SNAPSHOT mode maintains one physical persistent replication slot whose xmin pins the cluster OldestXmin, so a concurrent VACUUM cannot disturb the frozen view.  Disable to fall back to unpinned best-effort reads.  Requires wal_level >= replica and max_replication_slots > 0; otherwise pinning silently degrades with a one-shot WARNING.",
+							 &ob_snapshot_horizon_pin,
+							 true,
+							 PGC_SUSET,
+							 0,
+							 NULL,
+							 NULL,
+							 NULL);
 
 	/* -------- B1 delta-size observability (§5.6) -------- */
 	DefineCustomIntVariable("overlay_branch.delta_size_warn_rows",

@@ -6,7 +6,7 @@ The extension is verified by three layers. Only **L1 + L3** are gates for
 | Layer | Harness | Count | Gate? | What it proves |
 |---|---|---|---|---|
 | L3 | `pg_regress` (`test/regress/`) | 32 suites | yes | Functional correctness of the public API, guards, overlay semantics, planner pushdown, error paths |
-| L1 | `pg_isolation_regress` (`test/isolation/`) | 16 specs | yes | Concurrency correctness — CAS mutex, applying-freeze, snapshot mode, invalidation kickout, cross-session ReScan, pure-delta, keyless |
+| L1 | `pg_isolation_regress` (`test/isolation/`) | 17 specs | yes | Concurrency correctness — CAS mutex, applying-freeze, snapshot mode, snapshot-VACUUM horizon pin, invalidation kickout, cross-session ReScan, pure-delta, keyless |
 | L2 | `pgbench` (`test/bench/`) | manual | no | High-concurrency stress and reproducible performance baselines |
 
 ## Running
@@ -81,6 +81,7 @@ Each file is standalone-idempotent: it starts with
 | `keyless_version_chain` | Keyless read-side version-chain resolution: the overlay still shows the branch edit after a concurrent MAIN rewrite moves the anchor's ctid |
 | `keyless_upsert` | Keyless cross-session UPSERT arbitration: MAIN-hit re-anchoring, delta-hit key reuse, no-hit synthetic insert; a stale anchor → `0A000` |
 | `keyless_delete_invalidation` | Keyless anchor invalidated by a concurrent DELETE: the delta is dropped on the read side, apply → `0A000`, branch stays active |
+| `ob_snapshot_vacuum` | SNAPSHOT freeze survives a concurrent MAIN rewrite + `VACUUM` (replication-slot horizon pin) |
 
 ## L2 — `pgbench` (`test/bench/`)
 

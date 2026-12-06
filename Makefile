@@ -7,7 +7,8 @@ OBJS = \
 	src/delta_store.o \
 	src/write_redirect.o \
 	src/branch_lifecycle.o \
-	src/spi_helpers.o
+	src/spi_helpers.o \
+	src/snapshot_pin.o
 
 EXTENSION = overlay_branch
 DATA = overlay_branch--0.1.sql
@@ -64,7 +65,7 @@ ISOLATION_OPTS = \
 	--temp-config=$(srcdir)/temp_instance_shared_libs.conf
 
 # L1 pg_isolation_regress concurrency tests (T9 total acceptance).
-ISOLATION = ob_apply_mutex ob_state_inval ob_applying_freeze ob_snapshot_mode ob_branchscan_rescan pure_delta_upsert pure_delta_update pure_delta_delete ob_view_unify_rescan keyless_basic keyless_pure_delta_repeat keyless_apply_conflict keyless_version_chain keyless_upsert keyless_delete_invalidation ob_rr_reject
+ISOLATION = ob_apply_mutex ob_state_inval ob_applying_freeze ob_snapshot_mode ob_branchscan_rescan pure_delta_upsert pure_delta_update pure_delta_delete ob_view_unify_rescan keyless_basic keyless_pure_delta_repeat keyless_apply_conflict keyless_version_chain keyless_upsert keyless_delete_invalidation ob_rr_reject ob_snapshot_vacuum
 EXTRA_CLEAN += test_output test_output_iso output_iso output_l3 tmp_check tmp_check_iso
 
 # NOTE on test entry points:

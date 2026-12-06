@@ -620,12 +620,12 @@ SELECT current_branch() = '' AS i5_after_discard_current_empty;
 
 /* ============================================================
  * SECTION J: GUC SET/SHOW + Throttle Parameter Change Efficacy
- *   4 GUC registered in _PG_init.  Verify:
- *     J1. SHOW 4 GUCs = their documented defaults
+ *   5 GUCs registered in _PG_init.  Verify:
+ *     J1. SHOW 5 GUCs = their documented defaults
  *         (threshold=32, interval_ms=100, apply_strict_pins=on,
- *          use_shared_mem_pin_table=off)
- *     J2. SET + SHOW on user-settable ones (threshold / interval_ms)
- *         round-trip correctly.
+ *          use_shared_mem_pin_table=off, snapshot_horizon_pin=on)
+ *     J2. SET + SHOW on user-settable ones (threshold / interval_ms /
+ *         snapshot_horizon_pin) round-trip correctly.
  *     J3. SET overlay_branch.invalidation_check_threshold = 1
  *         + force flip catalog state to applied via manual UPDATE
  *         → the VERY NEXT call to force_invalidation_check() or
@@ -634,25 +634,28 @@ SELECT current_branch() = '' AS i5_after_discard_current_empty;
  *         as: state flipped → throttle(1) fires immediately on next
  *         is_active() call regardless of counter accumulation.
  *     J4. RESET GUC to defaults.
- *   (apply_strict_pins is PGC_SUSET → superuser test env (regress db
- *    superuser) can toggle; use_shared_mem_pin_table is
- *    PGC_POSTMASTER → can SET within session even if no-op until restart,
- *    value SHOWs correctly.)
+ *   (apply_strict_pins + snapshot_horizon_pin are PGC_SUSET → superuser
+ *    test env (regress db superuser) can toggle; use_shared_mem_pin_table
+ *    is PGC_POSTMASTER → can SET within session even if no-op until
+ *    restart, value SHOWs correctly.)
  * ============================================================ */
 
--- J1. Default values (4 GUCs)
+-- J1. Default values (5 GUCs)
 SHOW overlay_branch.invalidation_check_threshold;   -- expect 32
 SHOW overlay_branch.invalidation_check_interval_ms; -- expect 100
 SHOW overlay_branch.apply_strict_pins;              -- expect on
 SHOW overlay_branch.use_shared_mem_pin_table;       -- expect off
+SHOW overlay_branch.snapshot_horizon_pin;           -- expect on
 
 -- J2. Round-trip user-settable GUC
 SET overlay_branch.invalidation_check_threshold = 1;
 SET overlay_branch.invalidation_check_interval_ms = 10;
 SET overlay_branch.apply_strict_pins = off;
+SET overlay_branch.snapshot_horizon_pin = off;
 SHOW overlay_branch.invalidation_check_threshold;   -- expect 1
 SHOW overlay_branch.invalidation_check_interval_ms; -- expect 10
 SHOW overlay_branch.apply_strict_pins;              -- expect off
+SHOW overlay_branch.snapshot_horizon_pin;           -- expect off
 
 -- J3. Threshold=1 immediate fire test:
 --     create branch + enter; flip state manually; counter=1 already
@@ -680,7 +683,9 @@ SELECT current_branch() = '' AS j3_after_kick_empty;
 RESET overlay_branch.invalidation_check_threshold;
 RESET overlay_branch.invalidation_check_interval_ms;
 RESET overlay_branch.apply_strict_pins;
+RESET overlay_branch.snapshot_horizon_pin;
 SHOW overlay_branch.invalidation_check_threshold;   -- expect 32 again
+SHOW overlay_branch.snapshot_horizon_pin;           -- expect on again
 
 /* ============================================================
  * SECTION K: Boundary / Off-branch Safety

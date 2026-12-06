@@ -337,6 +337,29 @@ SELECT overlay_branch.use_branch(NULL);
 SELECT CASE WHEN count(*) = 0 THEN 'PASS:R19_TTL_MAIN_UNTOUCHED'
             ELSE 'FAIL:R19_TTL_MAIN_POLLUTED cnt=' || count(*) END AS r19_ttl_main
   FROM public.r_entry_t WHERE note = 'ttl_attempt';
+
+-- ----- R19 TTL kickout on a READ-ONLY session.  The DML case above reaches
+-- -----      the gate through the write-redirect opt-in; a session that only
+-- -----      ever issues SELECTs has NO executor-phase opt-in, so the expired
+-- -----      TTL must be caught in the planner phase of its next top-level
+-- -----      statement.  Regression guard for that read-only path (before the
+-- -----      fix the planner-hook suppression swallowed the TTL kickout, so a
+-- -----      pure reader stayed pinned to the expired frozen snapshot forever).
+SET overlay_branch._debug_snapshot_ttl_seconds = 2;
+SELECT overlay_branch.use_branch('br_r_entry', 'snapshot');
+SELECT CASE WHEN current_branch() = 'br_r_entry'
+            THEN 'PASS:R19_TTL_READONLY_ENTERED'
+            ELSE 'FAIL:R19_TTL_READONLY_ENTERED cur=' || current_branch() END
+       AS r19_read_entered;
+SELECT pg_sleep(3);   -- exceed the 2s cap while remaining a pure reader
+-- The next top-level SELECT MUST observe the expired TTL and revert to MAIN.
+-- After kickout current_branch() returns NULL (no active branch), not ''.
+SELECT CASE WHEN current_branch() IS NULL
+            THEN 'PASS:R19_TTL_READONLY_KICKED'
+            ELSE 'FAIL:R19_TTL_READONLY_KICKED cur=' || current_branch() END
+       AS r19_read_kicked;
+RESET overlay_branch._debug_snapshot_ttl_seconds;
+SELECT overlay_branch.use_branch(NULL);
 SELECT overlay_branch.discard_branch('br_r_entry');
 
 -- =====================================================================
