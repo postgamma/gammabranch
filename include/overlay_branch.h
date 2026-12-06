@@ -609,8 +609,15 @@ extern void overlay_guard_ereport_fail(const char *operation, const char *relnam
 
 /* Step7 ProcessUtility guard: T_TruncateStmt / T_DropStmt / T_AlterTable /
  * T_CreateStmt / T_IndexStmt / T_VacuumStmt / T_ClusterStmt / T_RenameStmt etc.
- * — any DDL on user rels inside branch mode. */
-extern bool overlay_guard_ddl_ok_for_branch(Node *parsetree, char **operation,
+ * — any DDL on user rels inside branch mode.
+ *
+ * is_subcommand is true when the statement was dispatched as a derived
+ * PROCESS_UTILITY_SUBCOMMAND of an enclosing utility statement (e.g. the
+ * IndexStmt transformCreateStmt derives from `CREATE TABLE ... PRIMARY KEY`);
+ * the gate already vetted that enclosing statement, so such a sub-object is
+ * admitted.  See overlay_guard_ddl_ok_for_branch(). */
+extern bool overlay_guard_ddl_ok_for_branch(Node *parsetree, bool is_subcommand,
+											 char **operation,
 											 char **objname, char **reason);
 
 /* ----------

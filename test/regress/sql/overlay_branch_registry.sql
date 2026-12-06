@@ -339,9 +339,12 @@ ALTER TABLE public.a7_users DROP CONSTRAINT a7_users_pkey;
 ALTER TABLE public.a7_users ADD PRIMARY KEY (id);
 SELECT public.discard_branch('br_a7_pk');
 
-/* ---- A7_D8/9/10: DDL INSIDE ACTIVE BRANCH → 0A000 §A7 schema-drift guard.
+/* ---- A7_D8/9/10: DDL INSIDE ACTIVE BRANCH §A7 schema-drift guard.
  *      (a) ALTER TABLE ADD COLUMN; (b) CREATE TABLE; (c) DROP TABLE.
- *      All three MUST raise feature_not_supported with §A7 marker.
+ *      ALTER and DROP still raise feature_not_supported with the §A7 marker.
+ *      A plain permanent-heap CREATE TABLE is now ALLOWED (§1.8 relaxation);
+ *      the shapes the branch model cannot manage stay rejected at CREATE
+ *      TABLE time (A7_D50..D58 below).
  *      Catch with BEGIN/EXCEPTION inside DO block and report WARNING only
  *      on failure (ERRORs would pollute the expected output diff).
  * ---- */
@@ -369,21 +372,15 @@ END $$;
 SELECT 'PASS:A7_D8_DDL_ALTER_INSIDE_BRANCH_0A000' AS a7_d8
  WHERE current_branch() = 'br_a7_ddl_inside';
 
--- (b) CREATE TABLE
-DO $$ BEGIN
-  BEGIN
-    CREATE TABLE public.a7_created_inside (id int PRIMARY KEY);
-    RAISE WARNING 'FAIL:A7_D9 — CREATE inside branch did not raise 0A000';
-  EXCEPTION WHEN feature_not_supported THEN
-    IF SQLERRM NOT LIKE '%§A7%' THEN
-      RAISE WARNING 'FAIL:A7_D9 — missing §A7 marker in errmsg: %', SQLERRM;
-    END IF;
-  WHEN OTHERS THEN
-    RAISE WARNING 'FAIL:A7_D9 — wrong SQLSTATE=%, SQLERRM=%', SQLSTATE, SQLERRM;
-  END;
-END $$;
-SELECT 'PASS:A7_D9_DDL_CREATE_INSIDE_BRANCH_0A000' AS a7_d9
- WHERE current_branch() = 'br_a7_ddl_inside';
+-- (b) CREATE TABLE — a plain permanent heap is now ALLOWED inside an active
+--     branch (§1.8 relaxation): it adds a brand-new managed relation that the
+--     schema-epoch registry picks up incrementally and that never drifts an
+--     already-registered managed table.  The derived PK/UNIQUE IndexStmt
+--     subcommand is admitted too (it belongs to the new relation).
+CREATE TABLE public.a7_created_inside (id int PRIMARY KEY, v text);
+SELECT 'PASS:A7_D9_DDL_CREATE_INSIDE_BRANCH_ALLOWED' AS a7_d9
+ WHERE current_branch() = 'br_a7_ddl_inside'
+   AND to_regclass('public.a7_created_inside') IS NOT NULL;
 
 -- (c) DROP TABLE
 DO $$ BEGIN
@@ -400,6 +397,174 @@ DO $$ BEGIN
 END $$;
 SELECT 'PASS:A7_D10_DDL_DROP_INSIDE_BRANCH_0A000' AS a7_d10
  WHERE current_branch() = 'br_a7_ddl_inside';
+
+/* ---- A7_D50..D57: CREATE TABLE relaxation boundary — the shapes the branch
+ *      model cannot manage stay rejected AT CREATE TABLE time with a clear
+ *      G01-mapped §A7 message, instead of surfacing later, out of context.
+ *      Before the relaxation these were all caught by the blanket "CREATE
+ *      TABLE is blocked" rule; now each must be caught by its own check:
+ *        D50 FOREIGN KEY            (G01 cat 1; derived AlterTableStmt would
+ *                                    otherwise abort as "cannot ALTER TABLE")
+ *        D51 GENERATED STORED       (G01 cat 6; would break apply_branch)
+ *        D52 EXCLUDE                (G01 cat 11)
+ *        D53 DEFERRABLE INITIALLY DEFERRED PK (G01 cat 10; column-level)
+ *        D54 UNLOGGED               (G01 cat 5)
+ *        D55 PARTITION BY           (G01 cat 3)
+ *        D56 INHERITS               (G01 cat 4)
+ *        D57 explicit CREATE INDEX  (user-issued, not a derived subcommand)
+ *      Each MUST raise 0A000 (§A7) and leave NO MAIN object behind.
+ * ---- */
+
+-- (b1) FOREIGN KEY → 0A000 (G01 category 1)
+DO $$ BEGIN
+  BEGIN
+    CREATE TABLE public.a7_fk_inside (id int PRIMARY KEY,
+                                      uid int REFERENCES public.a7_users(id));
+    RAISE WARNING 'FAIL:A7_D50 — FK CREATE inside branch did not raise 0A000';
+  EXCEPTION WHEN feature_not_supported THEN
+    IF SQLERRM NOT LIKE '%§A7%' THEN
+      RAISE WARNING 'FAIL:A7_D50 — missing §A7 marker: %', SQLERRM;
+    END IF;
+  WHEN OTHERS THEN
+    RAISE WARNING 'FAIL:A7_D50 — wrong SQLSTATE=%, SQLERRM=%', SQLSTATE, SQLERRM;
+  END;
+END $$;
+SELECT 'PASS:A7_D50_FK_CREATE_INSIDE_BRANCH_0A000' AS a7_d50
+ WHERE current_branch() = 'br_a7_ddl_inside';
+
+-- (b2) GENERATED STORED column → 0A000 (G01 category 6)
+DO $$ BEGIN
+  BEGIN
+    CREATE TABLE public.a7_gen_inside (id int PRIMARY KEY, a int,
+                                       b int GENERATED ALWAYS AS (a + 1) STORED);
+    RAISE WARNING 'FAIL:A7_D51 — GENERATED STORED CREATE inside branch did not raise 0A000';
+  EXCEPTION WHEN feature_not_supported THEN
+    IF SQLERRM NOT LIKE '%§A7%' THEN
+      RAISE WARNING 'FAIL:A7_D51 — missing §A7 marker: %', SQLERRM;
+    END IF;
+  WHEN OTHERS THEN
+    RAISE WARNING 'FAIL:A7_D51 — wrong SQLSTATE=%, SQLERRM=%', SQLSTATE, SQLERRM;
+  END;
+END $$;
+SELECT 'PASS:A7_D51_GENERATED_STORED_CREATE_INSIDE_BRANCH_0A000' AS a7_d51
+ WHERE current_branch() = 'br_a7_ddl_inside';
+
+-- (b3) EXCLUDE constraint → 0A000 (G01 category 11)
+DO $$ BEGIN
+  BEGIN
+    CREATE TABLE public.a7_excl_inside (id int PRIMARY KEY, room int,
+                                        EXCLUDE USING btree (room WITH =));
+    RAISE WARNING 'FAIL:A7_D52 — EXCLUDE CREATE inside branch did not raise 0A000';
+  EXCEPTION WHEN feature_not_supported THEN
+    IF SQLERRM NOT LIKE '%§A7%' THEN
+      RAISE WARNING 'FAIL:A7_D52 — missing §A7 marker: %', SQLERRM;
+    END IF;
+  WHEN OTHERS THEN
+    RAISE WARNING 'FAIL:A7_D52 — wrong SQLSTATE=%, SQLERRM=%', SQLSTATE, SQLERRM;
+  END;
+END $$;
+SELECT 'PASS:A7_D52_EXCLUDE_CREATE_INSIDE_BRANCH_0A000' AS a7_d52
+ WHERE current_branch() = 'br_a7_ddl_inside';
+
+-- (b4) column-level DEFERRABLE INITIALLY DEFERRED PRIMARY KEY → 0A000
+--      (G01 category 10; the raw DEFERRABLE/INITIALLY DEFERRED arrive as
+--      separate attribute nodes that must be folded onto the PK node)
+DO $$ BEGIN
+  BEGIN
+    CREATE TABLE public.a7_defpk_inside (id int PRIMARY KEY DEFERRABLE INITIALLY DEFERRED,
+                                         v text);
+    RAISE WARNING 'FAIL:A7_D53 — DEFERRABLE PK CREATE inside branch did not raise 0A000';
+  EXCEPTION WHEN feature_not_supported THEN
+    IF SQLERRM NOT LIKE '%§A7%' THEN
+      RAISE WARNING 'FAIL:A7_D53 — missing §A7 marker: %', SQLERRM;
+    END IF;
+  WHEN OTHERS THEN
+    RAISE WARNING 'FAIL:A7_D53 — wrong SQLSTATE=%, SQLERRM=%', SQLSTATE, SQLERRM;
+  END;
+END $$;
+SELECT 'PASS:A7_D53_DEFERRABLE_PK_CREATE_INSIDE_BRANCH_0A000' AS a7_d53
+ WHERE current_branch() = 'br_a7_ddl_inside';
+
+-- (b5) UNLOGGED → 0A000 (G01 category 5)
+DO $$ BEGIN
+  BEGIN
+    CREATE UNLOGGED TABLE public.a7_unlogged_inside (id int PRIMARY KEY, v text);
+    RAISE WARNING 'FAIL:A7_D54 — UNLOGGED CREATE inside branch did not raise 0A000';
+  EXCEPTION WHEN feature_not_supported THEN
+    IF SQLERRM NOT LIKE '%§A7%' THEN
+      RAISE WARNING 'FAIL:A7_D54 — missing §A7 marker: %', SQLERRM;
+    END IF;
+  WHEN OTHERS THEN
+    RAISE WARNING 'FAIL:A7_D54 — wrong SQLSTATE=%, SQLERRM=%', SQLSTATE, SQLERRM;
+  END;
+END $$;
+SELECT 'PASS:A7_D54_UNLOGGED_CREATE_INSIDE_BRANCH_0A000' AS a7_d54
+ WHERE current_branch() = 'br_a7_ddl_inside';
+
+-- (b6) PARTITION BY → 0A000 (G01 category 3)
+DO $$ BEGIN
+  BEGIN
+    CREATE TABLE public.a7_part_inside (id int PRIMARY KEY, v int) PARTITION BY RANGE (id);
+    RAISE WARNING 'FAIL:A7_D55 — PARTITION BY CREATE inside branch did not raise 0A000';
+  EXCEPTION WHEN feature_not_supported THEN
+    IF SQLERRM NOT LIKE '%§A7%' THEN
+      RAISE WARNING 'FAIL:A7_D55 — missing §A7 marker: %', SQLERRM;
+    END IF;
+  WHEN OTHERS THEN
+    RAISE WARNING 'FAIL:A7_D55 — wrong SQLSTATE=%, SQLERRM=%', SQLSTATE, SQLERRM;
+  END;
+END $$;
+SELECT 'PASS:A7_D55_PARTITION_CREATE_INSIDE_BRANCH_0A000' AS a7_d55
+ WHERE current_branch() = 'br_a7_ddl_inside';
+
+-- (b7) INHERITS → 0A000 (G01 category 4)
+DO $$ BEGIN
+  BEGIN
+    CREATE TABLE public.a7_inh_inside (extra int) INHERITS (public.a7_users);
+    RAISE WARNING 'FAIL:A7_D56 — INHERITS CREATE inside branch did not raise 0A000';
+  EXCEPTION WHEN feature_not_supported THEN
+    IF SQLERRM NOT LIKE '%§A7%' THEN
+      RAISE WARNING 'FAIL:A7_D56 — missing §A7 marker: %', SQLERRM;
+    END IF;
+  WHEN OTHERS THEN
+    RAISE WARNING 'FAIL:A7_D56 — wrong SQLSTATE=%, SQLERRM=%', SQLSTATE, SQLERRM;
+  END;
+END $$;
+SELECT 'PASS:A7_D56_INHERITS_CREATE_INSIDE_BRANCH_0A000' AS a7_d56
+ WHERE current_branch() = 'br_a7_ddl_inside';
+
+-- (b8) user-issued CREATE INDEX → 0A000 (only the derived PK/UNIQUE
+--      subcommand of an allowed CREATE TABLE is admitted, not a real index DDL)
+DO $$ BEGIN
+  BEGIN
+    CREATE INDEX a7_idx_inside ON public.a7_users (name);
+    RAISE WARNING 'FAIL:A7_D57 — CREATE INDEX inside branch did not raise 0A000';
+  EXCEPTION WHEN feature_not_supported THEN
+    IF SQLERRM NOT LIKE '%§A7%' THEN
+      RAISE WARNING 'FAIL:A7_D57 — missing §A7 marker: %', SQLERRM;
+    END IF;
+  WHEN OTHERS THEN
+    RAISE WARNING 'FAIL:A7_D57 — wrong SQLSTATE=%, SQLERRM=%', SQLSTATE, SQLERRM;
+  END;
+END $$;
+SELECT 'PASS:A7_D57_CREATE_INDEX_INSIDE_BRANCH_0A000' AS a7_d57
+ WHERE current_branch() = 'br_a7_ddl_inside';
+
+-- (b9) none of the rejected shapes leaked a MAIN object, and the allowed new
+--      table is the only relation the relaxation created.
+SELECT CASE
+         WHEN to_regclass('public.a7_created_inside') IS NOT NULL
+          AND to_regclass('public.a7_fk_inside') IS NULL
+          AND to_regclass('public.a7_gen_inside') IS NULL
+          AND to_regclass('public.a7_excl_inside') IS NULL
+          AND to_regclass('public.a7_defpk_inside') IS NULL
+          AND to_regclass('public.a7_unlogged_inside') IS NULL
+          AND to_regclass('public.a7_part_inside') IS NULL
+          AND to_regclass('public.a7_inh_inside') IS NULL
+          AND NOT EXISTS (SELECT 1 FROM pg_class WHERE relname = 'a7_idx_inside')
+        THEN 'PASS:A7_D58_CREATE_TABLE_REJECTION_BOUNDARY_NO_LEAK'
+        ELSE 'FAIL:A7_D58 — a rejected CREATE TABLE leaked or the allowed one is missing'
+       END AS a7_d58;
 
 /* ---- A7_D13..D19: deny-list gap — DDL that leaves a NEW persistent MAIN
  *      object (or materialises branch-private overlay rows) must also be

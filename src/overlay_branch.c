@@ -33,10 +33,12 @@
 #include "access/xact.h"
 #include "catalog/indexing.h"
 #include "catalog/namespace.h"
+#include "catalog/pg_attribute.h"
 #include "catalog/pg_database.h"
 #include "catalog/pg_proc.h"
 #include "catalog/pg_type.h"
 #include "commands/defrem.h"
+#include "commands/extension.h"
 #include "executor/executor.h"
 #include "executor/spi.h"
 #include "executor/tuptable.h"
@@ -45,6 +47,7 @@
 #include "miscadmin.h"
 #include "nodes/execnodes.h"
 #include "nodes/makefuncs.h"
+#include "parser/parse_type.h"
 #include "storage/lmgr.h"
 #include "tcop/utility.h"
 #include "utils/array.h"
@@ -1568,10 +1571,382 @@ ob_utility_targets_out_of_scope(Node *parsetree)
 	}
 }
 
+/* ---------- ob_find_column_def ----------
+ * CreateStmt helper: return the ColumnDef for `colname`, or NULL.  In the raw
+ * gram.y output (the shape this gate sees) ColumnDefs live in stmt->tableElts;
+ * a table-level PRIMARY KEY only names its columns, so to inspect a PK
+ * column's declared type/collation we must map the name back to its ColumnDef.
+ * ------------------------------------------------------------ */
+static ColumnDef *
+ob_find_column_def(CreateStmt *stmt, const char *colname)
+{
+	ListCell   *lc;
+
+	if (colname == NULL)
+		return NULL;
+
+	foreach(lc, stmt->tableElts)
+	{
+		Node	   *n = (Node *) lfirst(lc);
+		ColumnDef  *col;
+
+		if (!IsA(n, ColumnDef))
+			continue;
+		col = (ColumnDef *) n;
+		if (col->colname != NULL && strcmp(col->colname, colname) == 0)
+			return col;
+	}
+	return NULL;
+}
+
+/* ---------- ob_type_is_citext_derived_walk ----------
+ * True when `typid` is citext, a domain over citext, citext[] (element
+ * citext), or a domain over such an array — the transitive closure G01
+ * category 9 builds.  Domains cannot be cyclic, so this recursion terminates.
+ * ------------------------------------------------------------ */
+static bool
+ob_type_is_citext_derived_walk(Oid typid, Oid citext_oid)
+{
+	Oid			base;
+	Oid			elem;
+
+	if (typid == citext_oid)
+		return true;
+
+	base = getBaseType(typid);
+	if (base != typid && ob_type_is_citext_derived_walk(base, citext_oid))
+		return true;
+
+	elem = get_element_type(typid);
+	if (OidIsValid(elem) && elem != typid &&
+		ob_type_is_citext_derived_walk(elem, citext_oid))
+		return true;
+
+	return false;
+}
+
+/* ---------- ob_type_is_citext_derived ----------
+ * Resolve the citext base type from the citext extension (absent → never
+ * derived) and walk down from `typid`.  Mirrors G01 category 9.
+ * ------------------------------------------------------------ */
+static bool
+ob_type_is_citext_derived(Oid typid)
+{
+	Oid			ext_oid;
+	Oid			nsp;
+	Oid			citext_oid;
+
+	ext_oid = get_extension_oid("citext", true);
+	if (!OidIsValid(ext_oid))
+		return false;
+	nsp = get_extension_schema(ext_oid);
+	if (!OidIsValid(nsp))
+		return false;
+	citext_oid = GetSysCacheOid2(TYPENAMENSP, Anum_pg_type_oid,
+								 CStringGetDatum("citext"),
+								 ObjectIdGetDatum(nsp));
+	if (!OidIsValid(citext_oid))
+		return false;
+
+	return ob_type_is_citext_derived_walk(typid, citext_oid);
+}
+
+/* ---------- ob_pk_column_reject_reason ----------
+ * G01 categories 8/9: a PRIMARY KEY column whose equality class the delta
+ * identity (a text-rendered PK) cannot represent — a non-deterministic
+ * collation, or citext (case-insensitive).  Returns a palloc'd reason when the
+ * column must be rejected, else NULL.  `typid` is resolved with missing_ok so
+ * that a rewritten pseudo-type (e.g. "serial", which transformCreateStmt turns
+ * into int4+default before it is ever looked up) simply yields InvalidOid and
+ * is skipped — an int4 PK is perfectly manageable.
+ * ------------------------------------------------------------ */
+static char *
+ob_pk_column_reject_reason(CreateStmt *stmt, const char *colname)
+{
+	ColumnDef  *col;
+	Oid			typid;
+	Oid			collid;
+
+	col = ob_find_column_def(stmt, colname);
+	if (col == NULL || col->typeName == NULL)
+		return NULL;
+
+	typid = LookupTypeNameOid(NULL, col->typeName, true);
+	if (!OidIsValid(typid))
+		return NULL;
+
+	if (ob_type_is_citext_derived(typid))
+		return psprintf("PRIMARY KEY column \"%s\" is citext (or a domain/array over citext); the delta "
+						"identity stores the PK as text, whose equality is case-sensitive, so citext '=' "
+						"cannot be represented.  G01 category 9 rejects it, so the next create_branch "
+						"would abort (§A7 DDL RESTRICTED 0A000 — schema-drift guard)",
+						colname);
+
+	/* Only a collatable type can carry a collation; probing an explicit
+	 * COLLATE on a non-collatable type would raise PG's own error out of turn,
+	 * so gate on the type's default collation first. */
+	if (OidIsValid(get_typcollation(typid)))
+	{
+		collid = GetColumnDefCollation(NULL, col, typid);
+		if (OidIsValid(collid) && !get_collation_isdeterministic(collid))
+			return psprintf("PRIMARY KEY column \"%s\" uses a non-deterministic collation; the delta "
+							"identity stores the PK as text, which cannot represent an equality class "
+							"(e.g. case-insensitive) coarser than the text.  G01 category 8 rejects it, "
+							"so the next create_branch would abort "
+							"(§A7 DDL RESTRICTED 0A000 — schema-drift guard)",
+							colname);
+	}
+
+	return NULL;
+}
+
+/* ---------- ob_deferrable_pk_reason ----------
+ * Shared G01 category 10 message (a table-level PK carries initdeferred
+ * directly; a column-level one reaches us only after folding its raw
+ * DEFERRABLE/INITIALLY DEFERRED attribute nodes).
+ * ------------------------------------------------------------ */
+static char *
+ob_deferrable_pk_reason(void)
+{
+	return psprintf("a DEFERRABLE INITIALLY DEFERRED PRIMARY KEY is not supported by the branch "
+					"model (the delta identity is the PK, so it cannot hold a transient duplicate "
+					"PK); G01 category 10 rejects it, so the next create_branch would abort "
+					"(§A7 DDL RESTRICTED 0A000 — schema-drift guard)");
+}
+
+/* ---------- ob_constraint_shape_reject_reason ----------
+ * G01 categories 1/10/11: constraint shapes the branch model cannot manage,
+ * detectable from the raw Constraint node alone (no catalog lookup).  Returns a
+ * palloc'd reason, or NULL when the constraint is fine.
+ * ------------------------------------------------------------ */
+static char *
+ob_constraint_shape_reject_reason(Constraint *con)
+{
+	switch (con->contype)
+	{
+		case CONSTR_FOREIGN:
+			return psprintf("a FOREIGN KEY on the new table references another relation; G01 "
+							"category 1 rejects foreign keys, so the next create_branch would "
+							"abort (§A7 DDL RESTRICTED 0A000 — schema-drift guard)");
+		case CONSTR_EXCLUSION:
+			return psprintf("an EXCLUDE constraint on the new table is not supported by the "
+							"branch model; G01 category 11 rejects exclusion constraints, so "
+							"the next create_branch would abort "
+							"(§A7 DDL RESTRICTED 0A000 — schema-drift guard)");
+		case CONSTR_PRIMARY:
+			if (con->initdeferred)
+				return ob_deferrable_pk_reason();
+			break;
+		default:
+			break;
+	}
+	return NULL;
+}
+
+/* ---------- ob_create_table_is_branch_manageable ----------
+ * A7 relaxation (doc/internals.md §1.8): decide whether a CREATE TABLE issued
+ * while a branch is active may proceed.  It may when the new relation is a
+ * *plain permanent heap* table — the exact shape the branch machinery manages
+ * (relkind 'r', persistence 'p'): such a relation is added on top of the
+ * registered schema, is picked up incrementally by the schema-epoch registry
+ * (ob_registry_check_current_schema Stage 2b), and never drifts an already
+ * registered managed table, so it can be written through the delta and merged
+ * on apply like any pre-existing table.
+ *
+ * Every sub-form the branch model cannot manage is rejected HERE, each mapped
+ * onto the G01 category the next create_branch would also trip (so the error
+ * points at the offending clause instead of surfacing later, out of context):
+ *   • UNLOGGED            — G01 category 5 (relpersistence 'u');
+ *   • PARTITION BY        — G01 category 3 (relkind 'p', relispartition);
+ *   • PARTITION OF        — G01 categories 3+4 (relispartition/pg_inherits);
+ *   • INHERITS            — G01 category 4 (pg_inherits);
+ *   • FOREIGN KEY         — G01 category 1;
+ *   • GENERATED STORED    — G01 category 6 (apply would re-insert the value);
+ *   • EXCLUDE             — G01 category 11;
+ *   • DEFERRABLE INITIALLY DEFERRED PRIMARY KEY — G01 category 10;
+ *   • citext / non-deterministic-collation PRIMARY KEY — G01 categories 9/8.
+ * Validating at CREATE TABLE time is essential: a FOREIGN KEY is re-dispatched
+ * as an AlterTableStmt subcommand and would otherwise abort with a misleading
+ * "cannot ALTER TABLE", while a GENERATED STORED / EXCLUDE / DEFERRABLE-PK
+ * relation is created successfully and then breaks apply_branch.
+ *
+ * Returns true when the statement is allowed.  On false, *reason / *objname
+ * (when non-NULL) describe the rejection for overlay_guard_ereport_fail().
+ * ------------------------------------------------------------ */
+static bool
+ob_create_table_is_branch_manageable(CreateStmt *stmt, char **reason, char **objname)
+{
+	RangeVar   *rel = stmt->relation;
+	ListCell   *lc;
+
+	if (objname && rel != NULL && rel->relname != NULL)
+		*objname = pstrdup(rel->relname);
+
+	if (rel != NULL && rel->relpersistence == RELPERSISTENCE_UNLOGGED)
+	{
+		if (reason) *reason = psprintf("CREATE UNLOGGED TABLE inside an active branch leaves an UNLOGGED "
+									   "relation in MAIN; G01 category 5 rejects UNLOGGED tables, so the "
+									   "next create_branch would abort (§A7 DDL RESTRICTED 0A000 — schema-drift guard)");
+		return false;
+	}
+
+	if (stmt->partspec != NULL)
+	{
+		if (reason) *reason = psprintf("CREATE TABLE ... PARTITION BY inside an active branch leaves a "
+									   "partitioned relation (relkind 'p') in MAIN; G01 category 3 rejects "
+									   "partitioned tables, so the next create_branch would abort "
+									   "(§A7 DDL RESTRICTED 0A000 — schema-drift guard)");
+		return false;
+	}
+
+	if (stmt->partbound != NULL)
+	{
+		/* CREATE TABLE ... PARTITION OF: a partition child carries
+		 * pg_class.relispartition and an pg_inherits link to its parent,
+		 * both of which G01 rejects (categories 3 and 4). */
+		if (reason) *reason = psprintf("CREATE TABLE ... PARTITION OF inside an active branch leaves a "
+									   "partition child (relispartition / pg_inherits) in MAIN; G01 "
+									   "rejects partitions, so the next create_branch would abort "
+									   "(§A7 DDL RESTRICTED 0A000 — schema-drift guard)");
+		return false;
+	}
+
+	if (stmt->inhRelations != NIL)
+	{
+		if (reason) *reason = psprintf("CREATE TABLE ... INHERITS inside an active branch leaves an "
+									   "inheritance link in MAIN; G01 category 4 rejects inherited tables, "
+									   "so the next create_branch would abort "
+									   "(§A7 DDL RESTRICTED 0A000 — schema-drift guard)");
+		return false;
+	}
+
+	/* Raw gram.y output: ColumnDef and Constraint nodes are intermixed in
+	 * tableElts and stmt->constraints is NIL.  Inspect both the column-level
+	 * features (GENERATED STORED, a column-level constraint) and the
+	 * table-level constraints, then the PK columns' type/collation. */
+	foreach(lc, stmt->tableElts)
+	{
+		Node	   *n = (Node *) lfirst(lc);
+
+		if (IsA(n, ColumnDef))
+		{
+			ColumnDef  *col = (ColumnDef *) n;
+			ListCell   *cc;
+			Constraint *lastcon = NULL;
+			bool		pk_initdeferred = false;
+
+			/* G01 category 6: a GENERATED ALWAYS AS (...) STORED column.  In
+			 * the raw tree this is a column-level CONSTR_GENERATED node (the
+			 * ColumnDef.generated field is only filled in later, by
+			 * transformColumnDefinition); the loop below catches it by name,
+			 * but the field is also checked here as a safety net. */
+			if (col->generated == ATTRIBUTE_GENERATED_STORED)
+			{
+				if (reason) *reason = psprintf("column \"%s\" is GENERATED ALWAYS AS (...) STORED; the "
+											   "branch write path stores every column value and apply "
+											   "would re-insert the generated column directly, and G01 "
+											   "category 6 rejects it, so the next create_branch would "
+											   "abort (§A7 DDL RESTRICTED 0A000 — schema-drift guard)",
+											   col->colname ? col->colname : "?");
+				return false;
+			}
+
+			foreach(cc, col->constraints)
+			{
+				Constraint *con = (Constraint *) lfirst(cc);
+				char	   *r;
+
+				/* Raw DEFERRABLE / INITIALLY DEFERRED arrive as separate
+				 * attribute nodes that parse_utilcmd.c later folds into the
+				 * preceding attr-supporting constraint.  Fold here the same
+				 * way (without mutating the tree), so a column-level
+				 * `PRIMARY KEY ... DEFERRABLE INITIALLY DEFERRED` — which has
+				 * no initdeferred flag on the PK node itself — is still
+				 * caught (G01 category 10). */
+				if (con->contype == CONSTR_ATTR_DEFERRABLE ||
+					con->contype == CONSTR_ATTR_NOT_DEFERRABLE ||
+					con->contype == CONSTR_ATTR_DEFERRED ||
+					con->contype == CONSTR_ATTR_IMMEDIATE)
+				{
+					if (con->contype == CONSTR_ATTR_DEFERRED && lastcon != NULL &&
+						lastcon->contype == CONSTR_PRIMARY)
+						pk_initdeferred = true;
+					continue;
+				}
+
+				if (con->contype == CONSTR_GENERATED)
+				{
+					if (reason) *reason = psprintf("column \"%s\" is GENERATED ALWAYS AS (...) STORED; the "
+												   "branch write path stores every column value and apply "
+												   "would re-insert the generated column directly, and G01 "
+												   "category 6 rejects it, so the next create_branch would "
+												   "abort (§A7 DDL RESTRICTED 0A000 — schema-drift guard)",
+												   col->colname ? col->colname : "?");
+					return false;
+				}
+
+				if (con->contype == CONSTR_PRIMARY)
+				{
+					r = ob_pk_column_reject_reason(stmt, col->colname);
+					if (r != NULL)
+					{
+						if (reason) *reason = r;
+						return false;
+					}
+				}
+				r = ob_constraint_shape_reject_reason(con);
+				if (r != NULL)
+				{
+					if (reason) *reason = r;
+					return false;
+				}
+
+				if (con->contype == CONSTR_PRIMARY || con->contype == CONSTR_UNIQUE ||
+					con->contype == CONSTR_EXCLUSION || con->contype == CONSTR_FOREIGN)
+					lastcon = con;
+			}
+
+			if (pk_initdeferred)
+			{
+				if (reason) *reason = ob_deferrable_pk_reason();
+				return false;
+			}
+		}
+		else if (IsA(n, Constraint))
+		{
+			Constraint *con = (Constraint *) n;
+			char	   *r;
+
+			if (con->contype == CONSTR_PRIMARY)
+			{
+				ListCell   *kc;
+
+				foreach(kc, con->keys)
+				{
+					r = ob_pk_column_reject_reason(stmt, strVal(lfirst(kc)));
+					if (r != NULL)
+					{
+						if (reason) *reason = r;
+						return false;
+					}
+				}
+			}
+			r = ob_constraint_shape_reject_reason(con);
+			if (r != NULL)
+			{
+				if (reason) *reason = r;
+				return false;
+			}
+		}
+	}
+
+	return true;
+}
+
 /* ---------- overlay_guard_ddl_ok_for_branch ---------- */
 bool
-overlay_guard_ddl_ok_for_branch(Node *parsetree, char **operation,
-								 char **objname, char **reason)
+overlay_guard_ddl_ok_for_branch(Node *parsetree, bool is_subcommand,
+								 char **operation, char **objname, char **reason)
 {
 	if (operation) *operation = NULL;
 	if (objname) *objname = NULL;
@@ -1586,16 +1961,45 @@ overlay_guard_ddl_ok_for_branch(Node *parsetree, char **operation,
 	if (ob_utility_targets_out_of_scope(parsetree))
 		return true;
 
+	/* A derived subcommand (PROCESS_UTILITY_SUBCOMMAND) is an internal part
+	 * of an enclosing utility statement the gate has ALREADY vetted.  When
+	 * `CREATE TABLE ... PRIMARY KEY / UNIQUE` is allowed, transformCreateStmt
+	 * turns each table constraint into an IndexStmt that standard_ProcessUtility
+	 * re-dispatches as a subcommand of that very CREATE TABLE; the index
+	 * belongs to the brand-new relation and can never alter a pre-existing
+	 * managed MAIN table's pg_index/pg_class or plan costs, so it must be
+	 * admitted rather than treated as a user-issued CREATE INDEX.  Only
+	 * IndexStmts are admitted here: every other derived subcommand (a
+	 * CREATE VIEW / FOREIGN TABLE nested in CREATE SCHEMA or IMPORT FOREIGN
+	 * SCHEMA) must still be checked, so this is deliberately NOT a blanket
+	 * subcommand bypass (§1.8). */
+	if (is_subcommand && nodeTag(parsetree) == T_IndexStmt)
+		return true;
+
 	switch (nodeTag(parsetree))
 	{
 		case T_AlterTableStmt:
-		case T_CreateStmt:
 		{
 			if (operation) *operation = pstrdup(ob_utility_opname(nodeTag(parsetree)));
 			if (reason) *reason = psprintf("%s on MAIN user objects during an active branch would "
 										  "modify underlying schema/tables in place and break MAIN/delta "
 										  "join semantics after apply.  (§A7 DDL RESTRICTED 0A000 — schema-drift guard)",
 										  operation ? *operation : "DDL");
+			return false;
+		}
+
+		case T_CreateStmt:
+		{
+			/* A7 relaxation (§1.8): a *plain permanent heap* CREATE TABLE is
+			 * allowed inside an active branch — it adds a brand-new relation
+			 * that the schema-epoch registry picks up incrementally and never
+			 * drifts an already-registered managed table.  Only the relation
+			 * shapes the branch model cannot manage stay rejected. */
+			if (ob_create_table_is_branch_manageable((CreateStmt *) parsetree,
+													 reason, objname))
+				return true;
+
+			if (operation) *operation = pstrdup("CREATE TABLE");
 			return false;
 		}
 
@@ -1712,6 +2116,10 @@ overlay_guard_ddl_ok_for_branch(Node *parsetree, char **operation,
 
 		case T_IndexStmt:
 		{
+			/* Only a user-issued, top-level CREATE INDEX reaches here: the
+			 * IndexStmt that a table constraint inside an allowed CREATE TABLE
+			 * derives arrives as a PROCESS_UTILITY_SUBCOMMAND and already
+			 * returned true above. */
 			IndexStmt  *i = (IndexStmt *) parsetree;
 			Oid			rid = RangeVarGetRelid(i->relation, AccessShareLock, true);
 			char	   *rn = NULL;
@@ -1808,8 +2216,8 @@ overlay_guard_ddl_ok_for_branch(Node *parsetree, char **operation,
 					return true;
 				if (operation) *operation = pstrdup("CREATE/ALTER TYPE");
 				if (reason) *reason = psprintf("CREATE/ALTER TYPE leaves or mutates a new persistent type "
-											  "object in MAIN during an active branch; a branch cannot use it "
-											  "(CREATE TABLE is itself blocked) and it survives "
+											  "object in MAIN during an active branch; the type object is "
+											  "not part of the branch's registered schema, and it survives "
 											  "discard_branch (§A7 DDL RESTRICTED 0A000 — schema-drift guard)");
 				return false;
 			}
@@ -1832,8 +2240,8 @@ overlay_guard_ddl_ok_for_branch(Node *parsetree, char **operation,
 		case T_CreateDomainStmt:
 			if (operation) *operation = pstrdup("CREATE DOMAIN");
 			if (reason) *reason = psprintf("CREATE DOMAIN leaves a new persistent type object in MAIN during an "
-										  "active branch; a branch cannot use it (CREATE TABLE is itself "
-										  "blocked) and it survives discard_branch (§A7 DDL RESTRICTED 0A000 — "
+										  "active branch; the domain object is not part of the branch's registered "
+										  "schema, and it survives discard_branch (§A7 DDL RESTRICTED 0A000 — "
 										  "schema-drift guard)");
 			return false;
 
@@ -2119,6 +2527,7 @@ overlay_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 			default:
 				if (overlay_branch_is_active() &&
 					!overlay_guard_ddl_ok_for_branch(pstmt->utilityStmt,
+													  context == PROCESS_UTILITY_SUBCOMMAND,
 													  &op_name, &obj_name,
 													  &fail_reason))
 				{

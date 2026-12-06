@@ -557,7 +557,7 @@ redirect raises 55000 (write-through choke).
 
 **DDL gate (A7, deny-list).** While a branch is active the utility hook rejects
 user DDL that would mutate MAIN out of band with 0A000
-(`feature_not_supported`): `ALTER TABLE`, `CREATE TABLE`, `DROP` / `TRUNCATE` /
+(`feature_not_supported`): `ALTER TABLE`, `DROP` / `TRUNCATE` /
 `RENAME`, `CREATE INDEX`, `REINDEX`, `CLUSTER`, `VACUUM`/`ANALYZE`, `CREATE
 RULE`, `CREATE`/`ALTER POLICY`, `CREATE`/`ALTER TYPE`, `CREATE`/`ALTER
 DOMAIN`, `CREATE`/`ALTER SEQUENCE`, `CREATE`/`ALTER STATISTICS`, `CREATE`/`ALTER
@@ -652,6 +652,51 @@ Each is blocked only when its target is **in scope**; the session-private TEMP
 variants (`CREATE TEMP TABLE AS`, `CREATE TEMP TABLE`, `CREATE TEMP SEQUENCE`,
 …) stay allowed through `ob_utility_targets_out_of_scope` (§6.2 "Temp-table
 whitelist").
+
+**`CREATE TABLE` relaxation.** A plain, permanent-heap `CREATE TABLE`
+(`relkind 'r'`, `relpersistence 'p'`, no special shape) is **allowed** inside an
+active branch. Such a relation is not yet in the schema-epoch registry, and the
+registry is populated incrementally — the branch records the new relation on
+first touch — so it never drifts an already-registered managed table; it is then
+written through the delta and merged on apply like any pre-existing table. This
+lets a session do ordinary exploratory DDL (create a scratch table, fill it,
+`apply_branch`) without leaving branch mode. What stays rejected is any
+`CREATE TABLE` shape the branch model cannot manage, each caught **at
+`CREATE TABLE` time** with a `§A7` 0A000 whose text names the offending clause
+and is mapped onto the G01 category the next `create_branch` would also trip
+(`ob_create_table_is_branch_manageable`):
+
+- a **`FOREIGN KEY`** (column or table level) — G01 category 1. The derived
+  `AlterTableStmt` `FkConstraint` subcommand is re-dispatched by
+  `transformCreateStmt`, so without this check it would abort as a misleading
+  "cannot ALTER TABLE";
+- a **`GENERATED ALWAYS AS (...) STORED`** column — G01 category 6 (in the raw
+  parse tree this is a column-level `CONSTR_GENERATED` node). The branch write
+  path stores every column value and apply would re-insert the generated column
+  directly, so the relation would break `apply_branch`;
+- an **`EXCLUDE`** constraint — G01 category 11;
+- a **`PRIMARY KEY ... DEFERRABLE INITIALLY DEFERRED`** — G01 category 10 (a
+  table-level PK carries `initdeferred` directly; a column-level one arrives as
+  *separate* `CONSTR_ATTR_DEFERRABLE` / `CONSTR_ATTR_DEFERRED` nodes that the
+  check folds back onto the PK node without mutating the tree);
+- a **`PRIMARY KEY`** column whose type is `citext` (or a domain/array over
+  `citext`), or which carries a **non-deterministic collation** — G01
+  categories 9 / 8 (the delta identity stores the PK as text, which cannot
+  represent the coarser equality class);
+- an **`UNLOGGED`** table — G01 category 5;
+- a **`PARTITION BY`** / **`PARTITION OF`** table — G01 category 3 (and 4 for
+  the child's `pg_inherits` link);
+- an **`INHERITS`** table — G01 category 4.
+
+A user-issued **`CREATE INDEX`** also stays rejected. Only the *derived* PK /
+UNIQUE `IndexStmt` that `transformCreateStmt` emits for an admitted `CREATE
+TABLE` is let through: it arrives as a `PROCESS_UTILITY_SUBCOMMAND` and belongs
+to the brand-new relation, so the gate admits `is_subcommand && T_IndexStmt` and
+nothing else (a real index DDL names an existing MAIN relation and must be
+blocked; non-`IndexStmt` subcommands such as a `CREATE VIEW` nested in `CREATE
+SCHEMA` are still checked). The whole check honours `ob_utility_targets_out_of_scope`
+first, so a `CREATE TEMP TABLE` of any shape keeps flowing through the TEMP
+whitelist.
 
 A `DROP` of a **code object** must never reach that rel probe either. `DROP
 CAST` / `DROP TRANSFORM` (`OBJECT_CAST` / `OBJECT_TRANSFORM`) pack their target

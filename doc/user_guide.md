@@ -696,7 +696,7 @@ The following scenarios are **explicitly rejected** (they do not silently pass t
 | Scenario | Behavior | Typical error |
 |------|------|----------|
 | DML on a **no-primary-key** table | Rejected by default; ✅ in the experimental keyless mode (see §6.8) | `table must have a PRIMARY KEY for branch-mode DML ...` |
-| DDL inside a branch (CREATE/ALTER/DROP TABLE, etc.) | Rejected, with a hint to return to Main | `§A7 DDL RESTRICTED 0A000` (see §6.7) |
+| DDL inside a branch (ALTER/DROP TABLE, CREATE INDEX, etc.) | Rejected, with a hint to return to Main. A plain permanent-heap `CREATE TABLE` is **allowed** (picked up incrementally by the schema registry); an unmanageable table shape is rejected at `CREATE TABLE` time | `§A7 DDL RESTRICTED 0A000` (see §6.7) |
 | `INSERT ... ON CONFLICT` (UPSERT) | **Supported** (see §5.1) | N/A |
 | **Partitioned table** | Rejected | `overlay_branch does not support partitioned tables` |
 | **FK cascade write** | Rejected | `cannot modify via FK-triggered write` |
@@ -892,7 +892,8 @@ Alternative: use top-level DML with `RETURNING` directly (see §6.2).
 | Volatile predicates (`nextval()`, …) | ✅ Supported (evaluated once per row, matching native — no doubled side effects) |
 | Row-Level Security (`USING` and `WITH CHECK`) | ✅ Supported — the `USING` visibility filter is injected by the planner and covers branch reads / DML targets; the `WITH CHECK` new-row policy is replayed on the redirected post-image, so a policy-violating INSERT/UPDATE/UPSERT is rejected in a branch exactly as in Main |
 | TEMP table operations inside a branch | ✅ Supported (whitelisted) |
-| CREATE TABLE / ALTER / DROP / CREATE INDEX / DROP TRIGGER | ❌ 0A000 (execute back in Main) |
+| CREATE TABLE (plain permanent heap) | ✅ Supported — the new relation is picked up incrementally by the schema registry, so a scratch table can be created, filled and applied without leaving branch mode. A table shape the branch model cannot manage (FK / `GENERATED … STORED` / `EXCLUDE` / `DEFERRABLE INITIALLY DEFERRED` PK / `citext` or non-deterministic-collation PK / `UNLOGGED` / `PARTITION BY`·`PARTITION OF` / `INHERITS`) is ❌ 0A000 **at CREATE TABLE time** |
+| ALTER TABLE / DROP / CREATE INDEX / DROP TRIGGER (on Main objects) | ❌ 0A000 (execute back in Main) |
 | CREATE TABLE AS / SELECT INTO / CREATE MATERIALIZED VIEW | ❌ 0A000 — the query reads the branch OVERLAY, so the new Main relation would capture branch-private rows (a leak that survives `discard_branch`) |
 | CREATE VIEW / CREATE FOREIGN TABLE / CREATE TRIGGER | ❌ 0A000 — leaves a persistent Main object of a relkind/category the branch model forbids, poisoning the next `create_branch`. Session-private TEMP targets stay allowed |
 | Partitioned table | ❌ Rejected |
@@ -1252,11 +1253,11 @@ The freeze that blocks a writer while an apply/discard is in flight re-reads the
 
 ### 6.7 DDL RESTRICTED Inside an Active Branch
 
-After entering an active branch, DDL on Main user objects is rejected with `0A000`:
+After entering an active branch, most DDL on Main user objects is rejected with `0A000`:
 
 ```
-ERROR:  overlay_branch: cannot CREATE TABLE inside active branch "b_live":
-        CREATE TABLE on MAIN user objects during an active branch would modify
+ERROR:  overlay_branch: cannot ALTER TABLE inside active branch "b_live":
+        ALTER TABLE on MAIN user objects during an active branch would modify
         underlying schema/tables in place and break MAIN/delta join semantics
         after apply.  (§A7 DDL RESTRICTED 0A000 — schema-drift guard)
 HINT:  Switch back to the MAIN database before running this statement:
@@ -1265,16 +1266,37 @@ HINT:  Switch back to the MAIN database before running this statement:
            RESET overlay_branch.current;
 ```
 
-Protected DDL actions (all 0A000):
+> **`CREATE TABLE` is allowed** for a plain, permanent-heap table. The new
+> relation is not yet in the schema registry, and the registry is populated
+> incrementally, so creating it never drifts an already-registered managed table.
+> You can therefore create a scratch table, fill it with branch data and
+> `apply_branch` without leaving branch mode:
+>
+> ```sql
+> SELECT use_branch('b_scratch');
+> CREATE TABLE scratch (id int PRIMARY KEY, v text);   -- allowed
+> INSERT INTO scratch VALUES (1, 'x');
+> SELECT apply_branch('b_scratch');
+> ```
+>
+> The table shapes the branch model cannot manage stay rejected **at `CREATE
+> TABLE` time** (all `0A000`, each mapped to the G01 category that `create_branch`
+> would also trip): `FOREIGN KEY`, `GENERATED … STORED`, `EXCLUDE`,
+> `DEFERRABLE INITIALLY DEFERRED PRIMARY KEY`, a `citext` /
+> non-deterministic-collation PK, `UNLOGGED`, `PARTITION BY` / `PARTITION OF`,
+> and `INHERITS`. A user-issued `CREATE INDEX` is likewise rejected (only the
+> PK/UNIQUE index derived internally by an allowed `CREATE TABLE` is admitted).
+
+Protected DDL actions (all `0A000`):
 
 | Type | Behavior |
 |------|------|
-| CREATE TABLE / UNLOGGED TABLE | Intercepted (**except for TEMP tables**) |
+| CREATE TABLE | **Allowed** for a plain permanent heap (**TEMP tables always allowed**); an FK / `GENERATED … STORED` / `EXCLUDE` / deferred PK / `citext`·non-deterministic PK / `UNLOGGED` / `PARTITION BY`·`OF` / `INHERITS` table is rejected at `CREATE TABLE` time |
 | CREATE TABLE AS / SELECT INTO / CREATE MATERIALIZED VIEW | Intercepted — the query runs against the branch overlay, so the new Main relation would swallow branch-private rows |
 | CREATE VIEW / CREATE FOREIGN TABLE / CREATE TRIGGER | Intercepted — leaves an unsupported relkind/category in Main |
 | ALTER TABLE / ADD/DROP COLUMN / ALTER TYPE / SET SCHEMA | All intercepted |
 | DROP TABLE / DROP INDEX / TRUNCATE | All intercepted |
-| CREATE INDEX / DROP INDEX / REINDEX / CLUSTER | All intercepted |
+| CREATE INDEX / DROP INDEX / REINDEX / CLUSTER | All intercepted (the PK/UNIQUE index derived internally by an allowed `CREATE TABLE` is not user DDL and is not blocked) |
 | ALTER TYPE / CREATE TYPE / DROP TYPE | All intercepted |
 | ALTER DOMAIN / CREATE DOMAIN / DROP DOMAIN | All intercepted |
 | ALTER TABLE ADD/DROP/ENABLE/DISABLE TRIGGER | All intercepted |

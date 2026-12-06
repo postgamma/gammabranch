@@ -900,15 +900,7 @@ SELECT use_branch('b_applychk');
 (1 row)
 
 CREATE TABLE IF NOT EXISTS t_applytbl (pk int PRIMARY KEY, v text);
-ERROR:  overlay_branch: cannot CREATE TABLE inside active branch "b_applychk": CREATE TABLE on MAIN user objects during an active branch would modify underlying schema/tables in place and break MAIN/delta join semantics after apply.  (§A7 DDL RESTRICTED 0A000 — schema-drift guard)
-HINT:  Switch back to the MAIN database before running this statement:
-    SELECT overlay_branch.discard_branch('b_applychk');
-  or
-    RESET overlay_branch.current;
 INSERT INTO t_applytbl VALUES (1, 'x');
-ERROR:  relation "t_applytbl" does not exist
-LINE 1: INSERT INTO t_applytbl VALUES (1, 'x');
-                    ^
 SELECT apply_branch('b_applychk');
  apply_branch 
 --------------
