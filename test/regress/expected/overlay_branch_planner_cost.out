@@ -13,6 +13,20 @@
 -- Tags: A8, D-3, cost_model, planner, join_order, PK_pred_fastpath, EXPLAIN
 CREATE EXTENSION IF NOT EXISTS overlay_branch;
 NOTICE:  extension "overlay_branch" already exists, skipping
+-- Helper: capture EXPLAIN (FORMAT text) lines into a set so they can be
+-- asserted on from SQL.  `INSERT INTO t EXPLAIN ...` is NOT valid SQL, so the
+-- capture has to run the EXPLAIN from inside PL/pgSQL (SPI returns the plan
+-- lines as rows).  Defined before the branch is entered so the helper's own
+-- creation never depends on the DDL gate.
+CREATE OR REPLACE FUNCTION a8_explain(q text) RETURNS SETOF text
+LANGUAGE plpgsql AS $$
+DECLARE
+  r text;
+BEGIN
+  FOR r IN EXECUTE 'EXPLAIN (FORMAT text, COSTS on) ' || q LOOP
+    RETURN NEXT r;
+  END LOOP;
+END $$;
 -- ============================================================
 -- A8_FIXTURE: 200 MAIN rows; write 14 rows inside a branch
 -- => N=200, M_est=0.05*200=10 clamped.
@@ -74,33 +88,27 @@ SET client_min_messages = 'log';
 -- ============================================================
 -- A8.1 SEQSCAN COST != 0.00 AUTO-ASSERTION
 -- ============================================================
--- (Subquery reformatting trick for pg_regress: build a temp table of
---  EXPLAIN lines, then assert on them.)
+-- (Build a temp table of EXPLAIN lines via a8_explain(), then assert on them.)
 CREATE TEMP TABLE a8_seq_explain (line text);
-ERROR:  overlay_branch: cannot CREATE TABLE inside active branch "a8_cost_branch": CREATE TABLE on MAIN user objects during an active branch would modify underlying schema/tables in place and break MAIN/delta join semantics after apply.  (§A7 DDL RESTRICTED 0A000 — schema-drift guard)
-HINT:  Switch back to the MAIN database before running this statement:
-    SELECT overlay_branch.discard_branch('a8_cost_branch');
-  or
-    RESET overlay_branch.current;
-INSERT INTO a8_seq_explain
-  EXPLAIN (FORMAT text, COSTS on) SELECT * FROM a8_planner;
-ERROR:  syntax error at or near "EXPLAIN"
-LINE 2:   EXPLAIN (FORMAT text, COSTS on) SELECT * FROM a8_planner;
-          ^
+INSERT INTO a8_seq_explain SELECT * FROM a8_explain('SELECT * FROM a8_planner');
 -- Full visual output
 SELECT line AS a8_1_seqscan_explain FROM a8_seq_explain;
-ERROR:  relation "a8_seq_explain" does not exist
-LINE 1: SELECT line AS a8_1_seqscan_explain FROM a8_seq_explain;
-                                                 ^
+                                    a8_1_seqscan_explain                                     
+---------------------------------------------------------------------------------------------
+ Custom Scan (overlay_branch_branchscan) on a8_planner  (cost=0.50..10.60 rows=200 width=14)
+(1 row)
+
 -- Assert: at least one line contains "overlay_branch_branchscan"
 SELECT CASE
          WHEN EXISTS (SELECT 1 FROM a8_seq_explain WHERE line ~* 'overlay_branch_branchscan')
          THEN 'A8_1A_SCAN_NODE_PASS'
          ELSE 'A8_1A_SCAN_NODE_FAIL'
        END AS res;
-ERROR:  relation "a8_seq_explain" does not exist
-LINE 2:          WHEN EXISTS (SELECT 1 FROM a8_seq_explain WHERE lin...
-                                            ^
+         res          
+----------------------
+ A8_1A_SCAN_NODE_PASS
+(1 row)
+
 -- Assert: first line cost NOT 0.00..0.00 pattern (not like "cost=0.00..0.00")
 SELECT CASE
          WHEN EXISTS (SELECT 1 FROM a8_seq_explain
@@ -111,37 +119,37 @@ SELECT CASE
          THEN 'A8_1B_COST_NONZERO_PASS'
          ELSE 'A8_1B_COST_NONZERO_FAIL: see below visual'
        END AS res;
-ERROR:  relation "a8_seq_explain" does not exist
-LINE 2:          WHEN EXISTS (SELECT 1 FROM a8_seq_explain
-                                            ^
+           res           
+-------------------------
+ A8_1B_COST_NONZERO_PASS
+(1 row)
+
 SELECT line AS a8_1_fail_ctx FROM a8_seq_explain WHERE line ~ 'cost=';
-ERROR:  relation "a8_seq_explain" does not exist
-LINE 1: SELECT line AS a8_1_fail_ctx FROM a8_seq_explain WHERE line ...
-                                          ^
+                                        a8_1_fail_ctx                                        
+---------------------------------------------------------------------------------------------
+ Custom Scan (overlay_branch_branchscan) on a8_planner  (cost=0.50..10.60 rows=200 width=14)
+(1 row)
+
 -- ============================================================
 -- A8.2 PK-PRED COST != 0.00 + FAST PATH << SEQ COST
 -- ============================================================
 CREATE TEMP TABLE a8_pk_explain (line text);
-ERROR:  overlay_branch: cannot CREATE TABLE inside active branch "a8_cost_branch": CREATE TABLE on MAIN user objects during an active branch would modify underlying schema/tables in place and break MAIN/delta join semantics after apply.  (§A7 DDL RESTRICTED 0A000 — schema-drift guard)
-HINT:  Switch back to the MAIN database before running this statement:
-    SELECT overlay_branch.discard_branch('a8_cost_branch');
-  or
-    RESET overlay_branch.current;
-INSERT INTO a8_pk_explain
-  EXPLAIN (FORMAT text, COSTS on) SELECT * FROM a8_planner WHERE id = 42;
-ERROR:  syntax error at or near "EXPLAIN"
-LINE 2:   EXPLAIN (FORMAT text, COSTS on) SELECT * FROM a8_planner W...
-          ^
+INSERT INTO a8_pk_explain SELECT * FROM a8_explain('SELECT * FROM a8_planner WHERE id = 42');
 SELECT line AS a8_2_pk_pred_explain FROM a8_pk_explain;
-ERROR:  relation "a8_pk_explain" does not exist
-LINE 1: SELECT line AS a8_2_pk_pred_explain FROM a8_pk_explain;
-                                                 ^
+                                   a8_2_pk_pred_explain                                   
+------------------------------------------------------------------------------------------
+ Custom Scan (overlay_branch_branchscan) on a8_planner  (cost=0.50..0.65 rows=1 width=14)
+   Filter: (id = 42)
+(2 rows)
+
 SELECT CASE
          WHEN EXISTS (SELECT 1 FROM a8_pk_explain WHERE line ~* 'overlay_branch_branchscan')
          THEN 'A8_2A_PKSCAN_NODE_PASS' ELSE 'A8_2A_PKSCAN_NODE_FAIL' END AS res;
-ERROR:  relation "a8_pk_explain" does not exist
-LINE 2:          WHEN EXISTS (SELECT 1 FROM a8_pk_explain WHERE line...
-                                            ^
+          res           
+------------------------
+ A8_2A_PKSCAN_NODE_PASS
+(1 row)
+
 SELECT CASE
          WHEN EXISTS (SELECT 1 FROM a8_pk_explain
                        WHERE line ~ 'cost='
@@ -151,33 +159,27 @@ SELECT CASE
          THEN 'A8_2B_PK_COST_NONZERO_PASS'
          ELSE 'A8_2B_PK_COST_NONZERO_FAIL'
        END AS res;
-ERROR:  relation "a8_pk_explain" does not exist
-LINE 2:          WHEN EXISTS (SELECT 1 FROM a8_pk_explain
-                                            ^
+            res             
+----------------------------
+ A8_2B_PK_COST_NONZERO_PASS
+(1 row)
+
 -- Extract the total-cost number from both explain first lines
 -- (cost=startup..total rows=X ...) then assert PK total < seq total.
 CREATE TEMP TABLE a8_cost_numeric(label text, total_cost float);
-ERROR:  overlay_branch: cannot CREATE TABLE inside active branch "a8_cost_branch": CREATE TABLE on MAIN user objects during an active branch would modify underlying schema/tables in place and break MAIN/delta join semantics after apply.  (§A7 DDL RESTRICTED 0A000 — schema-drift guard)
-HINT:  Switch back to the MAIN database before running this statement:
-    SELECT overlay_branch.discard_branch('a8_cost_branch');
-  or
-    RESET overlay_branch.current;
 INSERT INTO a8_cost_numeric
   SELECT 'seq', substring(line, 'cost=[0-9.]+[.][.]([0-9.]+)')::float
     FROM a8_seq_explain WHERE line ~ 'cost=' LIMIT 1;
-ERROR:  relation "a8_cost_numeric" does not exist
-LINE 1: INSERT INTO a8_cost_numeric
-                    ^
 INSERT INTO a8_cost_numeric
   SELECT 'pk',  substring(line, 'cost=[0-9.]+[.][.]([0-9.]+)')::float
     FROM a8_pk_explain  WHERE line ~ 'cost=' LIMIT 1;
-ERROR:  relation "a8_cost_numeric" does not exist
-LINE 1: INSERT INTO a8_cost_numeric
-                    ^
 SELECT label, total_cost AS a8_total_cost FROM a8_cost_numeric ORDER BY label;
-ERROR:  relation "a8_cost_numeric" does not exist
-LINE 1: SELECT label, total_cost AS a8_total_cost FROM a8_cost_numer...
-                                                       ^
+ label | a8_total_cost 
+-------+---------------
+ pk    |          0.65
+ seq   |          10.6
+(2 rows)
+
 SELECT CASE
          WHEN (SELECT total_cost FROM a8_cost_numeric WHERE label='pk')
             < (SELECT total_cost FROM a8_cost_numeric WHERE label='seq')
@@ -186,39 +188,41 @@ SELECT CASE
               (SELECT total_cost FROM a8_cost_numeric WHERE label='pk') ||
               ' seq=' || (SELECT total_cost FROM a8_cost_numeric WHERE label='seq')
        END AS res;
-ERROR:  relation "a8_cost_numeric" does not exist
-LINE 2:          WHEN (SELECT total_cost FROM a8_cost_numeric WHERE ...
-                                              ^
+            res            
+---------------------------
+ A8_2C_PK_LT_SEQ_COST_PASS
+(1 row)
+
 -- ============================================================
 -- A8.3 SELF-JOIN STABLE: 2 overlay_branch_branchscan instances
 --       (branch active => planner has no alternative; pathlist prune
 --        guarantees both sides use BranchScan.)
 -- ============================================================
 CREATE TEMP TABLE a8_sj_explain (line text);
-ERROR:  overlay_branch: cannot CREATE TABLE inside active branch "a8_cost_branch": CREATE TABLE on MAIN user objects during an active branch would modify underlying schema/tables in place and break MAIN/delta join semantics after apply.  (§A7 DDL RESTRICTED 0A000 — schema-drift guard)
-HINT:  Switch back to the MAIN database before running this statement:
-    SELECT overlay_branch.discard_branch('a8_cost_branch');
-  or
-    RESET overlay_branch.current;
 INSERT INTO a8_sj_explain
-  EXPLAIN (FORMAT text, COSTS on)
-    SELECT count(*) FROM a8_planner a JOIN a8_planner b ON (a.id = b.id + 1);
-ERROR:  syntax error at or near "EXPLAIN"
-LINE 2:   EXPLAIN (FORMAT text, COSTS on)
-          ^
+  SELECT * FROM a8_explain('SELECT count(*) FROM a8_planner a JOIN a8_planner b ON (a.id = b.id + 1)');
 SELECT line AS a8_3_selfjoin_explain FROM a8_sj_explain;
-ERROR:  relation "a8_sj_explain" does not exist
-LINE 1: SELECT line AS a8_3_selfjoin_explain FROM a8_sj_explain;
-                                                  ^
+                                             a8_3_selfjoin_explain                                              
+----------------------------------------------------------------------------------------------------------------
+ Aggregate  (cost=718.73..718.74 rows=1 width=8)
+   ->  Nested Loop  (cost=1.00..718.23 rows=200 width=0)
+         Join Filter: (a.id = (b.id + 1))
+         ->  Custom Scan (overlay_branch_branchscan) on a8_planner b  (cost=0.50..10.60 rows=200 width=4)
+         ->  Materialize  (cost=0.50..11.60 rows=200 width=4)
+               ->  Custom Scan (overlay_branch_branchscan) on a8_planner a  (cost=0.50..10.60 rows=200 width=4)
+(6 rows)
+
 SELECT CASE
          WHEN (SELECT count(*) FROM a8_sj_explain WHERE line ~* 'overlay_branch_branchscan') = 2
          THEN 'A8_3A_TWO_CUSTOMSCAN_PASS'
          ELSE 'A8_3A_TWO_CUSTOMSCAN_FAIL: cnt=' ||
               (SELECT count(*) FROM a8_sj_explain WHERE line ~* 'overlay_branch_branchscan')
        END AS res;
-ERROR:  relation "a8_sj_explain" does not exist
-LINE 2:          WHEN (SELECT count(*) FROM a8_sj_explain WHERE line...
-                                            ^
+            res            
+---------------------------
+ A8_3A_TWO_CUSTOMSCAN_PASS
+(1 row)
+
 -- Correctness (same assertion as A2_SJ1 12-pair variant; verify we do NOT
 -- regress the self-join semantic under A8 cost model.)
 SELECT CASE WHEN count(*) = 210 THEN 'A8_3B_SJ_CORRECT_PASS' ELSE 'A8_3B_SJ_CORRECT_FAIL:'||count(*) END AS res
@@ -244,4 +248,5 @@ SELECT overlay_branch.discard_branch('a8_cost_branch');
 (1 row)
 
 DROP TABLE a8_planner;
+DROP FUNCTION a8_explain(text);
 RESET client_min_messages;

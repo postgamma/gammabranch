@@ -135,6 +135,39 @@ ob_release_branch_advisory_lock(int32 bid, LOCKMODE lockmode)
 #define OBSCHEMA				"overlay_branch"
 
 /* ----------
+ * ob_schema_out_of_scope(): the single decision point for "is this namespace
+ * ever overlay-managed?".  System catalogs, the SQL information schema, the
+ * extension's own schema, TOAST tables (pg_toast / pg_toast_temp_*) and
+ * session-private temporary relations (pg_temp_<n>) are ALL out of scope: the
+ * read-injection (branch_scan.c B0), the write-redirect gate
+ * (overlay_should_redirect), the rel/DDL guards and the A3/A5 write-through
+ * choke must treat every one of them as "not a managed relation".
+ *
+ * Temp relations in particular are private to one backend (a temp table lives
+ * in pg_temp_<n>, its TOAST table in pg_toast_temp_<n>), so they can never be
+ * part of the shared MAIN another session applies into — a write to one must
+ * NEVER become a delta row and a DDL on one must NEVER be blocked (§1.8, §6.2
+ * "Temp-table whitelist").
+ *
+ * Pure and allocation-free so the BranchScan B0 pre-check may run it before
+ * any other C entry into the module (see the ordering rule in branch_scan.c).
+ * ----------
+ */
+static inline bool
+ob_schema_out_of_scope(const char *nspname)
+{
+	if (nspname == NULL)
+		return false;
+	if (strcmp(nspname, "pg_catalog") == 0 ||
+		strcmp(nspname, "information_schema") == 0 ||
+		strncmp(nspname, "pg_toast", 8) == 0 ||
+		strncmp(nspname, "pg_temp_", 8) == 0 ||
+		strcmp(nspname, OBSCHEMA) == 0)
+		return true;
+	return false;
+}
+
+/* ----------
  * Branch states
  * ----------
  */

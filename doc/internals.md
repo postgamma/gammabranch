@@ -522,6 +522,15 @@ the first hit is reported:
 10. A PRIMARY KEY declared `DEFERRABLE INITIALLY DEFERRED`.
 11. An EXCLUDE constraint.
 
+Temporary relations are deliberately **out of scope**: a session-local temp
+table lives in `pg_temp_<n>` and its TOAST table in `pg_toast_temp_<n>`
+(`relkind` `t`). Neither is overlay-managed (a temp relation is private to one
+backend and can never be part of the shared MAIN a different session applies
+into), so every category skips schemas matching `^pg_(toast_)?temp_`. Without
+this exclusion category 7 would flag the temp TOAST table and refuse
+`create_branch` for the whole database merely because the calling session had
+created a temp table with a varlena column.
+
 Categories 8 and 9 are refused because their equality classes cannot be
 represented by a canonical text delta key (§1.5); both probes test only the PK's
 **key** columns (`i.indkey[0:i.indnkeyatts-1]`), so an INCLUDE (non-key) column
@@ -1485,8 +1494,18 @@ built with set-based DML so `M` stays controllable. Output goes to
   UPDATE of `pg_branch.mode`, removing the row-lock interlock of concurrent use;
   a one-argument GUC SET reuses the cached mode so snapshot mode survives
   leave→re-enter.
-- **Temp-table whitelist.** DDL interception (§1.8) exempts session-private TEMP
-  objects.
+- **Temp-table whitelist.** Session-private TEMP relations (`pg_temp_<n>`, plus
+  the `pg_toast_temp_<n>` behind them) and the other out-of-scope namespaces
+  (`pg_catalog`, `information_schema`, `pg_toast*`, `overlay_branch`) are exempt
+  at **every** runtime entry point, not just the `create_branch` G01 pre-flight
+  (§1.8). The single decision point is `ob_schema_out_of_scope()` in
+  `include/overlay_branch.h`, applied by: the write redirect
+  (`overlay_should_redirect`, so a temp write is never captured into the delta),
+  the BranchScan planner hook B0 (so a temp read is never overlaid), the
+  write-through choke, and the utility-hook DDL gate
+  (`ob_utility_targets_out_of_scope`, so `CREATE`/`ALTER`/`DROP`/`TRUNCATE`/
+  `REINDEX`/`CLUSTER`/`VACUUM` aimed at a temp object pass instead of raising
+  0A000).
 - **Publication leak (G06).** PG 17 has no table-level `publish=false` for plain
   heaps, so a throttled one-shot WARNING is emitted at the lifecycle entry points
   when a publication covering the delta would break isolation, failing open under

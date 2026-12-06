@@ -301,7 +301,7 @@ DROP ROLE IF EXISTS regress_g02_bob;
 /* =====================================================================
  * Section G01: create_branch scope pre-flight guard (FAIL FAST)
  *
- * Overview (18 sub-cases, PASS labels prefix PASS:G01_SCOPE_*):
+ * Overview (24 sub-cases, PASS labels prefix PASS:G01_SCOPE_*):
  *   G01_A clean-schema create OK after cleanup
  *   G01_B FK-pk-side table rejects
  *   G01_C FK-fk-side table rejects
@@ -325,6 +325,9 @@ DROP ROLE IF EXISTS regress_g02_bob;
  *   G01_M EXCLUDE constraint rejects -- native enforces it immediately
  *          (23P01) but the redirect's eager probe only models UNIQUE
  *          indexes, so a violating write would land silently in the delta
+ *   G01_N a session-local TEMP table (and its temp TOAST table,
+ *          relkind 't', in pg_toast_temp_<n>) is out of scope and must
+ *          NOT block create_branch
  *
  * NOTE: Each sub-case uses DROP ... IF EXISTS / CREATE ... inside its
  * own block, and after assert it DROPs the offending object so the
@@ -624,6 +627,55 @@ EXCEPTION WHEN feature_not_supported THEN NULL; END $$;
 SELECT 'PASS:G01_SCOPE_M_EXCLUDE_REJECTED' AS g01_m_label
  WHERE NOT EXISTS (SELECT 1 FROM public.pg_branch WHERE branch_name='br_g01_should_fail_m');
 DROP TABLE public.excl_g01;
+
+/* ---- G01_N: TEMP relations are out of scope.
+ *      A session-local temp table resides in pg_temp_<n> and, for any
+ *      varlena column, gets a temp TOAST table in pg_toast_temp_<n>
+ *      (relkind 't').  Neither is overlay-managed (temp relations are
+ *      private to this backend), so neither may block create_branch on
+ *      the shared MAIN schema. */
+CREATE TEMP TABLE tmp_g01 (id int, v text);
+SELECT CASE WHEN (SELECT public.create_branch('br_g01_temp_ok') IS NOT NULL)
+            THEN 'PASS:G01_SCOPE_N_TEMP_TABLE_ALLOWED'
+            ELSE 'FAIL:G01_N' END AS g01_n;
+SELECT public.discard_branch('br_g01_temp_ok');
+DROP TABLE tmp_g01;
+
+/* ---- G01_O: TEMP relations are out of scope at RUNTIME, not only at
+ *      create_branch.  A session-private temp relation (pg_temp_<n>) must
+ *      never have its writes captured into the branch delta, and DDL aimed
+ *      at it must never be blocked by the A7 schema-drift gate.  Regression
+ *      guard for the "temp-table write leaked into the delta / temp DDL
+ *      blocked inside a branch" defect. */
+CREATE TABLE public.tmpscope_main (id int PRIMARY KEY, v int);
+INSERT INTO public.tmpscope_main VALUES (1, 10);
+SELECT create_branch('br_g01_tmpscope');
+SELECT use_branch('br_g01_tmpscope');
+-- (a) CREATE TEMP TABLE inside an active branch must pass the DDL gate.
+CREATE TEMP TABLE tmp_scope (id int PRIMARY KEY, v int);
+INSERT INTO tmp_scope VALUES (1, 10);
+-- (b) A write to the temp table must NOT be redirected into the delta.
+INSERT INTO tmp_scope VALUES (2, 20);
+-- (c) Reads see the temp rows as-is (BranchScan skips out-of-scope rels).
+SELECT CASE WHEN (SELECT count(*) FROM tmp_scope) = 2
+            THEN 'PASS:G01_SCOPE_O_TEMP_READ_OK' ELSE 'FAIL:G01_O: read' END AS g01_o_read;
+-- (d) CREATE INDEX / TRUNCATE / DROP on the temp relation must all pass.
+CREATE INDEX tmp_scope_v_idx ON tmp_scope (v);
+TRUNCATE tmp_scope;
+DROP TABLE tmp_scope;
+-- (e) The branch delta must be empty: no temp write was captured.
+SELECT CASE WHEN (SELECT count(*) FROM overlay_branch.pg_branch_delta d
+                    JOIN overlay_branch.pg_branch b ON b.branch_id = d.branch_id
+                   WHERE b.branch_name = 'br_g01_tmpscope') = 0
+            THEN 'PASS:G01_SCOPE_O_TEMP_NOT_IN_DELTA'
+            ELSE 'FAIL:G01_O: temp write leaked into delta' END AS g01_o;
+-- (f) Applying the (empty) branch leaves MAIN untouched.
+SELECT use_branch(NULL);
+SELECT apply_branch('br_g01_tmpscope');
+SELECT CASE WHEN (SELECT count(*) FROM public.tmpscope_main) = 1
+            THEN 'PASS:G01_SCOPE_O_MAIN_UNTOUCHED'
+            ELSE 'FAIL:G01_O: MAIN polluted by temp write' END AS g01_o_main;
+DROP TABLE public.tmpscope_main;
 
 /* ---- G01_Z: FINAL clean-schema create OK AFTER all G01 blocks DROPPED.
  *      Sanity guard — ensures every sub-case above actually dropped

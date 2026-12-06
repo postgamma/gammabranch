@@ -1499,11 +1499,7 @@ ob_branchscan_planner_hook(PlannerInfo *root, RelOptInfo *rel,
 
         nspoid = get_rel_namespace(rte->relid);
         nspname = get_namespace_name(nspoid);
-        if (nspname != NULL &&
-            (strcmp(nspname, "pg_catalog") == 0 ||
-             strcmp(nspname, "information_schema") == 0 ||
-             strncmp(nspname, "pg_toast", 8) == 0 ||
-             strcmp(nspname, OBSCHEMA) == 0))
+        if (ob_schema_out_of_scope(nspname))
             return;
     }
 

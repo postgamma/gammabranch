@@ -14,6 +14,21 @@
 
 CREATE EXTENSION IF NOT EXISTS overlay_branch;
 
+-- Helper: capture EXPLAIN (FORMAT text) lines into a set so they can be
+-- asserted on from SQL.  `INSERT INTO t EXPLAIN ...` is NOT valid SQL, so the
+-- capture has to run the EXPLAIN from inside PL/pgSQL (SPI returns the plan
+-- lines as rows).  Defined before the branch is entered so the helper's own
+-- creation never depends on the DDL gate.
+CREATE OR REPLACE FUNCTION a8_explain(q text) RETURNS SETOF text
+LANGUAGE plpgsql AS $$
+DECLARE
+  r text;
+BEGIN
+  FOR r IN EXECUTE 'EXPLAIN (FORMAT text, COSTS on) ' || q LOOP
+    RETURN NEXT r;
+  END LOOP;
+END $$;
+
 -- ============================================================
 -- A8_FIXTURE: 200 MAIN rows; write 14 rows inside a branch
 -- => N=200, M_est=0.05*200=10 clamped.
@@ -60,11 +75,9 @@ SET client_min_messages = 'log';
 -- ============================================================
 -- A8.1 SEQSCAN COST != 0.00 AUTO-ASSERTION
 -- ============================================================
--- (Subquery reformatting trick for pg_regress: build a temp table of
---  EXPLAIN lines, then assert on them.)
+-- (Build a temp table of EXPLAIN lines via a8_explain(), then assert on them.)
 CREATE TEMP TABLE a8_seq_explain (line text);
-INSERT INTO a8_seq_explain
-  EXPLAIN (FORMAT text, COSTS on) SELECT * FROM a8_planner;
+INSERT INTO a8_seq_explain SELECT * FROM a8_explain('SELECT * FROM a8_planner');
 -- Full visual output
 SELECT line AS a8_1_seqscan_explain FROM a8_seq_explain;
 
@@ -90,8 +103,7 @@ SELECT line AS a8_1_fail_ctx FROM a8_seq_explain WHERE line ~ 'cost=';
 -- A8.2 PK-PRED COST != 0.00 + FAST PATH << SEQ COST
 -- ============================================================
 CREATE TEMP TABLE a8_pk_explain (line text);
-INSERT INTO a8_pk_explain
-  EXPLAIN (FORMAT text, COSTS on) SELECT * FROM a8_planner WHERE id = 42;
+INSERT INTO a8_pk_explain SELECT * FROM a8_explain('SELECT * FROM a8_planner WHERE id = 42');
 SELECT line AS a8_2_pk_pred_explain FROM a8_pk_explain;
 
 SELECT CASE
@@ -134,8 +146,7 @@ SELECT CASE
 -- ============================================================
 CREATE TEMP TABLE a8_sj_explain (line text);
 INSERT INTO a8_sj_explain
-  EXPLAIN (FORMAT text, COSTS on)
-    SELECT count(*) FROM a8_planner a JOIN a8_planner b ON (a.id = b.id + 1);
+  SELECT * FROM a8_explain('SELECT count(*) FROM a8_planner a JOIN a8_planner b ON (a.id = b.id + 1)');
 SELECT line AS a8_3_selfjoin_explain FROM a8_sj_explain;
 
 SELECT CASE
@@ -156,4 +167,5 @@ SELECT CASE WHEN count(*) = 210 THEN 'A8_3B_SJ_CORRECT_PASS' ELSE 'A8_3B_SJ_CORR
 SELECT overlay_branch.use_branch(NULL);
 SELECT overlay_branch.discard_branch('a8_cost_branch');
 DROP TABLE a8_planner;
+DROP FUNCTION a8_explain(text);
 RESET client_min_messages;

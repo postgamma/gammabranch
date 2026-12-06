@@ -2903,10 +2903,17 @@ overlay_should_redirect(Relation rel)
 	if (rel->rd_rel->relisshared)
 		return false;
 
-	/* Layer 2: never store writes to overlay_branch.* catalogs as delta again */
+	/* Layer 2: never store writes to an out-of-scope namespace as delta:
+	 * the extension's own catalogs, the system/public system schemas, TOAST
+	 * tables and — critically — session-private TEMP relations.  A temp
+	 * relation lives in pg_temp_<n> and is visible to this backend only, so
+	 * a write to one can never belong in the shared MAIN that another
+	 * session applies into; redirecting it would leak private rows into the
+	 * delta and land them on a same-named MAIN table at apply time
+	 * (§1.8, §6.2 "Temp-table whitelist"). */
 	nspoid = RelationGetNamespace(rel);
 	nspname = get_namespace_name(nspoid);
-	if (nspname != NULL && strcmp(nspname, OBSCHEMA) == 0)
+	if (ob_schema_out_of_scope(nspname))
 		return false;
 
 	/* Layer 3: only regular heap tables */

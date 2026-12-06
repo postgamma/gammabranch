@@ -46,9 +46,9 @@
 --     - INSERT 201..205      (orphan, pure delta)
 --   Expected grp=7 set = {1..5, 146..155, 201..205} = 20 rows.
 --
---   Plan-shape probing goes through a DO block with SPI EXECUTE because the
---   A7 gate rejects DDL (including CREATE TEMP TABLE) while a branch is
---   active; all DDL here runs before use_branch / after discard_branch.
+--   Plan-shape probing goes through a DO block with SPI EXECUTE; all DDL here
+--   runs before use_branch / after discard_branch (the A7 gate rejects DDL on
+--   managed tables while a branch is active; session-private TEMP DDL passes).
 --
 -- Tags: RD-1, RD-2, MF-5, pushdown, pass2, orphan, branch_scan, volatile
 CREATE EXTENSION IF NOT EXISTS overlay_branch;

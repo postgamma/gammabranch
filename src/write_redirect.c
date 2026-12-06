@@ -1663,9 +1663,7 @@ overlay_executor_run_intercept(QueryDesc *queryDesc,
 					if (!OidIsValid(nspoid)) continue;
 					nsp = get_namespace_name(nspoid);
 					if (nsp == NULL) continue;
-					if (strcmp(nsp, "pg_catalog") == 0 ||
-						strcmp(nsp, OBSCHEMA) == 0 ||
-						strncmp(nsp, "pg_toast", 8) == 0)
+					if (ob_schema_out_of_scope(nsp))
 						continue;
 					has_managed_rel = true;
 					break;
@@ -1715,10 +1713,7 @@ overlay_executor_run_intercept(QueryDesc *queryDesc,
 					all_protected = false;
 					break;
 				}
-				if (strcmp(nsp, "pg_catalog") != 0 &&
-					strcmp(nsp, "information_schema") != 0 &&
-					strncmp(nsp, "pg_toast", 8) != 0 &&
-					strcmp(nsp, OBSCHEMA) != 0)
+				if (!ob_schema_out_of_scope(nsp))
 				{
 					all_protected = false;
 					break;
@@ -4094,10 +4089,7 @@ ob_write_redirect_done:
 				if (!OidIsValid(nspoid)) continue;
 				nsp = get_namespace_name(nspoid);
 				if (nsp == NULL) continue;
-				if (strcmp(nsp, "pg_catalog") == 0 ||
-					strcmp(nsp, "information_schema") == 0 ||
-					strncmp(nsp, "pg_toast", 8) == 0 ||
-					strcmp(nsp, OBSCHEMA) == 0)
+				if (ob_schema_out_of_scope(nsp))
 					continue;
 				has_managed = true;
 				break;

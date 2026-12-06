@@ -44,8 +44,8 @@
 --   1 MB; with the leaks present the redirected-UPDATE loop alone grows it
 --   by several MB, and the pure-delta loop by ~2 MB.
 --
---   The probes run inside a DO block because the A7 gate rejects DDL
---   (including CREATE TEMP TABLE) while a branch is active.
+--   The probes run inside a DO block because the A7 gate rejects DDL on
+--   managed tables while a branch is active (session-private TEMP DDL passes).
 --
 --   A second audit round (full-tree review of every SPI allocation site)
 --   found more of the same disease, covering three more shapes, each with its

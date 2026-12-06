@@ -1167,10 +1167,7 @@ overlay_guard_rel_ok(Relation rel, char **reason)
 	nspoid = RelationGetNamespace(rel);
 	nspname = get_namespace_name(nspoid);
 	if (nspname == NULL) return true;
-	if (strcmp(nspname, "pg_catalog") == 0 ||
-		strcmp(nspname, "information_schema") == 0 ||
-		strncmp(nspname, "pg_toast", 8) == 0 ||
-		strcmp(nspname, OBSCHEMA) == 0)
+	if (ob_schema_out_of_scope(nspname))
 		return true;
 
 	switch (rel->rd_rel->relkind)
@@ -1293,11 +1290,7 @@ ob_relid_is_user_table(Oid relid, Relation *outrel, char **relname_out)
 		return false;
 	}
 
-	if (strcmp(nspname, "pg_catalog") == 0 ||
-		strcmp(nspname, "information_schema") == 0 ||
-		strncmp(nspname, "pg_toast", 8) == 0 ||
-		strcmp(nspname, OBSCHEMA) == 0 ||
-		rel->rd_rel->relisshared)
+	if (ob_schema_out_of_scope(nspname) || rel->rd_rel->relisshared)
 	{
 		relation_close(rel, AccessShareLock);
 		return false;
@@ -1356,6 +1349,138 @@ ob_utility_opname(NodeTag tag)
 	}
 }
 
+/* ---------- ob_relid_out_of_scope ----------
+ * True when relid resolves into an out-of-scope namespace (system schema /
+ * TOAST / session-private TEMP / the extension's own schema).  A cheap
+ * Oid→namespace probe; unlike ob_relid_is_user_table() it does not open the
+ * relation, so it is safe to call from the DDL gate. */
+static bool
+ob_relid_out_of_scope(Oid relid)
+{
+	Oid			nspoid;
+	char	   *nspname;
+
+	if (!OidIsValid(relid))
+		return false;
+	nspoid = get_rel_namespace(relid);
+	if (!OidIsValid(nspoid))
+		return false;
+	nspname = get_namespace_name(nspoid);
+	return ob_schema_out_of_scope(nspname);
+}
+
+/* ---------- ob_rangevar_out_of_scope ----------
+ * True when a RangeVar names an out-of-scope target.  Handles both the
+ * not-yet-existing case (CREATE: relpersistence flag / explicit schema name)
+ * and the existing case (resolve the relid, then inspect its namespace). */
+static bool
+ob_rangevar_out_of_scope(RangeVar *rv)
+{
+	Oid			nspoid;
+	Oid			relid;
+	char	   *nspname;
+
+	if (rv == NULL)
+		return false;
+	if (rv->relpersistence == RELPERSISTENCE_TEMP)
+		return true;
+	if (rv->schemaname != NULL)
+	{
+		/* "pg_temp" is the alias the parser keeps for the session's own
+		 * temp namespace; the catalog name is always pg_temp_<n>. */
+		if (strcmp(rv->schemaname, "pg_temp") == 0)
+			return true;
+		nspoid = get_namespace_oid(rv->schemaname, true);
+		if (OidIsValid(nspoid))
+		{
+			nspname = get_namespace_name(nspoid);
+			if (ob_schema_out_of_scope(nspname))
+				return true;
+		}
+	}
+	relid = RangeVarGetRelid(rv, AccessShareLock, true);
+	return ob_relid_out_of_scope(relid);
+}
+
+/* ---------- ob_utility_targets_out_of_scope ----------
+ * True when EVERY object named by a utility/DDL statement is out of scope
+ * (see ob_schema_out_of_scope).  Such statements can neither drift a managed
+ * MAIN table nor pollute the shared delta, so the A7 gate must let them
+ * through — most importantly DDL on session-private TEMP relations, which are
+ * invisible to every other session and can never be part of the shared MAIN
+ * that apply merges into (§1.8, §6.2 "Temp-table whitelist").
+ *
+ * Conservative by construction: a statement that also names a managed user
+ * object (or whose targets cannot be classified) stays restricted. */
+static bool
+ob_utility_targets_out_of_scope(Node *parsetree)
+{
+	switch (nodeTag(parsetree))
+	{
+		case T_CreateStmt:
+			return ob_rangevar_out_of_scope(((CreateStmt *) parsetree)->relation);
+		case T_AlterTableStmt:
+			return ob_rangevar_out_of_scope(((AlterTableStmt *) parsetree)->relation);
+		case T_IndexStmt:
+			return ob_rangevar_out_of_scope(((IndexStmt *) parsetree)->relation);
+		case T_ReindexStmt:
+			return ob_rangevar_out_of_scope(((ReindexStmt *) parsetree)->relation);
+		case T_ClusterStmt:
+			return ob_rangevar_out_of_scope(((ClusterStmt *) parsetree)->relation);
+		case T_RenameStmt:
+			return ob_rangevar_out_of_scope(((RenameStmt *) parsetree)->relation);
+		case T_TruncateStmt:
+			{
+				TruncateStmt *t = (TruncateStmt *) parsetree;
+				ListCell   *lc;
+
+				if (t->relations == NIL)
+					return false;
+				foreach(lc, t->relations)
+				{
+					if (!ob_rangevar_out_of_scope((RangeVar *) lfirst(lc)))
+						return false;
+				}
+				return true;
+			}
+		case T_VacuumStmt:
+			{
+				VacuumStmt *v = (VacuumStmt *) parsetree;
+				ListCell   *lc;
+
+				if (v->rels == NIL)
+					return false;
+				foreach(lc, v->rels)
+				{
+					VacuumRelation *vr = (VacuumRelation *) lfirst(lc);
+
+					if (!ob_rangevar_out_of_scope(vr->relation))
+						return false;
+				}
+				return true;
+			}
+		case T_DropStmt:
+			{
+				DropStmt   *d = (DropStmt *) parsetree;
+				ListCell   *lc;
+
+				if (d->objects == NIL)
+					return false;
+				foreach(lc, d->objects)
+				{
+					Node	   *n = (Node *) lfirst(lc);
+
+					if (!IsA(n, List) ||
+						!ob_rangevar_out_of_scope(makeRangeVarFromNameList((List *) n)))
+						return false;
+				}
+				return true;
+			}
+		default:
+			return false;
+	}
+}
+
 /* ---------- overlay_guard_ddl_ok_for_branch ---------- */
 bool
 overlay_guard_ddl_ok_for_branch(Node *parsetree, char **operation,
@@ -1366,6 +1491,13 @@ overlay_guard_ddl_ok_for_branch(Node *parsetree, char **operation,
 	if (reason) *reason = NULL;
 	if (!overlay_branch_is_active()) return true;
 	if (parsetree == NULL) return true;
+
+	/* Out-of-scope targets (session-private TEMP relations, TOAST, the
+	 * system schemas, the extension's own schema) are never managed: DDL on
+	 * them can neither drift a managed MAIN table nor pollute the delta, so
+	 * the A7 gate lets it pass (§1.8, §6.2 "Temp-table whitelist"). */
+	if (ob_utility_targets_out_of_scope(parsetree))
+		return true;
 
 	switch (nodeTag(parsetree))
 	{
