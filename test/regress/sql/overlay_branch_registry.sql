@@ -398,7 +398,7 @@ END $$;
 SELECT 'PASS:A7_D10_DDL_DROP_INSIDE_BRANCH_0A000' AS a7_d10
  WHERE current_branch() = 'br_a7_ddl_inside';
 
-/* ---- A7_D50..D57: CREATE TABLE relaxation boundary — the shapes the branch
+/* ---- A7_D50..D60: CREATE TABLE relaxation boundary — the shapes the branch
  *      model cannot manage stay rejected AT CREATE TABLE time with a clear
  *      G01-mapped §A7 message, instead of surfacing later, out of context.
  *      Before the relaxation these were all caught by the blanket "CREATE
@@ -412,6 +412,10 @@ SELECT 'PASS:A7_D10_DDL_DROP_INSIDE_BRANCH_0A000' AS a7_d10
  *        D55 PARTITION BY           (G01 cat 3)
  *        D56 INHERITS               (G01 cat 4)
  *        D57 explicit CREATE INDEX  (user-issued, not a derived subcommand)
+ *        D59 serial column          (needs a MAIN sequence; derived
+ *                                    CreateSeqStmt would abort as
+ *                                    "cannot CREATE SEQUENCE")
+ *        D60 GENERATED AS IDENTITY  (same as D59)
  *      Each MUST raise 0A000 (§A7) and leave NO MAIN object behind.
  * ---- */
 
@@ -550,6 +554,43 @@ END $$;
 SELECT 'PASS:A7_D57_CREATE_INDEX_INSIDE_BRANCH_0A000' AS a7_d57
  WHERE current_branch() = 'br_a7_ddl_inside';
 
+-- (b10) serial column → 0A000 with a CREATE TABLE-level message that names the
+--       column, not the derived "cannot CREATE SEQUENCE": transformCreateStmt
+--       rewrites `serial` into int4 + a derived CreateSeqStmt subcommand only
+--       AFTER the gate has run, so the gate must catch the pseudo-type itself.
+DO $$ BEGIN
+  BEGIN
+    CREATE TABLE public.a7_serial_inside (id serial PRIMARY KEY, v text);
+    RAISE WARNING 'FAIL:A7_D59 — serial CREATE inside branch did not raise 0A000';
+  EXCEPTION WHEN feature_not_supported THEN
+    IF SQLERRM NOT LIKE '%§A7%' OR SQLERRM NOT LIKE '%is declared serial%' THEN
+      RAISE WARNING 'FAIL:A7_D59 — wrong errmsg (want CREATE TABLE naming the serial column): %', SQLERRM;
+    END IF;
+  WHEN OTHERS THEN
+    RAISE WARNING 'FAIL:A7_D59 — wrong SQLSTATE=%, SQLERRM=%', SQLSTATE, SQLERRM;
+  END;
+END $$;
+SELECT 'PASS:A7_D59_SERIAL_CREATE_INSIDE_BRANCH_0A000' AS a7_d59
+ WHERE current_branch() = 'br_a7_ddl_inside';
+
+-- (b11) GENERATED ... AS IDENTITY column → 0A000 with the same rationale
+--       (the raw column-level CONSTR_IDENTITY node is rewritten into a derived
+--       CreateSeqStmt subcommand only after the gate has run).
+DO $$ BEGIN
+  BEGIN
+    CREATE TABLE public.a7_ident_inside (id int GENERATED ALWAYS AS IDENTITY PRIMARY KEY, v text);
+    RAISE WARNING 'FAIL:A7_D60 — IDENTITY CREATE inside branch did not raise 0A000';
+  EXCEPTION WHEN feature_not_supported THEN
+    IF SQLERRM NOT LIKE '%§A7%' OR SQLERRM NOT LIKE '%AS IDENTITY%' THEN
+      RAISE WARNING 'FAIL:A7_D60 — wrong errmsg (want CREATE TABLE naming the identity column): %', SQLERRM;
+    END IF;
+  WHEN OTHERS THEN
+    RAISE WARNING 'FAIL:A7_D60 — wrong SQLSTATE=%, SQLERRM=%', SQLSTATE, SQLERRM;
+  END;
+END $$;
+SELECT 'PASS:A7_D60_IDENTITY_CREATE_INSIDE_BRANCH_0A000' AS a7_d60
+ WHERE current_branch() = 'br_a7_ddl_inside';
+
 -- (b9) none of the rejected shapes leaked a MAIN object, and the allowed new
 --      table is the only relation the relaxation created.
 SELECT CASE
@@ -561,6 +602,8 @@ SELECT CASE
           AND to_regclass('public.a7_unlogged_inside') IS NULL
           AND to_regclass('public.a7_part_inside') IS NULL
           AND to_regclass('public.a7_inh_inside') IS NULL
+          AND to_regclass('public.a7_serial_inside') IS NULL
+          AND to_regclass('public.a7_ident_inside') IS NULL
           AND NOT EXISTS (SELECT 1 FROM pg_class WHERE relname = 'a7_idx_inside')
         THEN 'PASS:A7_D58_CREATE_TABLE_REJECTION_BOUNDARY_NO_LEAK'
         ELSE 'FAIL:A7_D58 — a rejected CREATE TABLE leaked or the allowed one is missing'

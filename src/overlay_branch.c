@@ -1764,11 +1764,16 @@ ob_constraint_shape_reject_reason(Constraint *con)
  *   • GENERATED STORED    — G01 category 6 (apply would re-insert the value);
  *   • EXCLUDE             — G01 category 11;
  *   • DEFERRABLE INITIALLY DEFERRED PRIMARY KEY — G01 category 10;
- *   • citext / non-deterministic-collation PRIMARY KEY — G01 categories 9/8.
+ *   • citext / non-deterministic-collation PRIMARY KEY — G01 categories 9/8;
+ *   • serial / IDENTITY column — needs a MAIN sequence (relkind 'S'), which a
+ *     branch does not admit, exactly like an explicit CREATE SEQUENCE.
  * Validating at CREATE TABLE time is essential: a FOREIGN KEY is re-dispatched
  * as an AlterTableStmt subcommand and would otherwise abort with a misleading
  * "cannot ALTER TABLE", while a GENERATED STORED / EXCLUDE / DEFERRABLE-PK
- * relation is created successfully and then breaks apply_branch.
+ * relation is created successfully and then breaks apply_branch.  Likewise a
+ * serial / IDENTITY column is only rewritten into a derived CreateSeqStmt by
+ * transformCreateStmt *after* this gate runs, so it would otherwise abort as a
+ * misleading "cannot CREATE SEQUENCE".
  *
  * Returns true when the statement is allowed.  On false, *reason / *objname
  * (when non-NULL) describe the rejection for overlay_guard_ereport_fail().
@@ -1834,6 +1839,7 @@ ob_create_table_is_branch_manageable(CreateStmt *stmt, char **reason, char **obj
 			ListCell   *cc;
 			Constraint *lastcon = NULL;
 			bool		pk_initdeferred = false;
+			char	   *typname;
 
 			/* G01 category 6: a GENERATED ALWAYS AS (...) STORED column.  In
 			 * the raw tree this is a column-level CONSTR_GENERATED node (the
@@ -1849,6 +1855,40 @@ ob_create_table_is_branch_manageable(CreateStmt *stmt, char **reason, char **obj
 											   "abort (§A7 DDL RESTRICTED 0A000 — schema-drift guard)",
 											   col->colname ? col->colname : "?");
 				return false;
+			}
+
+			/* A serial / bigserial / smallserial column (also spelled
+			 * serial2 / serial4 / serial8) is a pseudo-type this gate still
+			 * sees verbatim: transformCreateStmt rewrites it only later, into
+			 * a plain integer column plus a derived CreateSeqStmt (+
+			 * AlterSeqStmt) subcommand.  That sequence is a MAIN relkind 'S'
+			 * object the branch model does not admit (just like an explicit
+			 * CREATE SEQUENCE), so without this check the statement would
+			 * abort as a misleading "cannot CREATE SEQUENCE".  The single-name
+			 * test mirrors transformColumnDefinition exactly (a schema-
+			 * qualified or quoted name is not treated as serial there either). */
+			if (col->typeName != NULL &&
+				list_length(col->typeName->names) == 1 &&
+				!col->typeName->pct_type)
+			{
+				typname = strVal(linitial(col->typeName->names));
+				if (strcmp(typname, "smallserial") == 0 ||
+					strcmp(typname, "serial2") == 0 ||
+					strcmp(typname, "serial") == 0 ||
+					strcmp(typname, "serial4") == 0 ||
+					strcmp(typname, "bigserial") == 0 ||
+					strcmp(typname, "serial8") == 0)
+				{
+					if (reason) *reason = psprintf("column \"%s\" is declared %s; a serial column needs "
+												   "a MAIN sequence, which inside an active branch is an "
+												   "unmanaged relkind 'S' object (the derived CREATE "
+												   "SEQUENCE / ALTER SEQUENCE subcommands are rejected).  "
+												   "Create the table in MAIN first, or declare a plain "
+												   "integer column (§A7 DDL RESTRICTED 0A000 — "
+												   "schema-drift guard)",
+												   col->colname ? col->colname : "?", typname);
+					return false;
+				}
 			}
 
 			foreach(cc, col->constraints)
@@ -1881,6 +1921,25 @@ ob_create_table_is_branch_manageable(CreateStmt *stmt, char **reason, char **obj
 												   "would re-insert the generated column directly, and G01 "
 												   "category 6 rejects it, so the next create_branch would "
 												   "abort (§A7 DDL RESTRICTED 0A000 — schema-drift guard)",
+												   col->colname ? col->colname : "?");
+					return false;
+				}
+
+				/* A GENERATED ... AS IDENTITY column (raw column-level
+				 * CONSTR_IDENTITY node) likewise needs a MAIN sequence: it is
+				 * rewritten into a derived CreateSeqStmt (+ AlterSeqStmt)
+				 * subcommand, so without this check the statement would abort
+				 * as a misleading "cannot CREATE SEQUENCE".  Both ALWAYS and
+				 * BY DEFAULT forms arrive as CONSTR_IDENTITY. */
+				if (con->contype == CONSTR_IDENTITY)
+				{
+					if (reason) *reason = psprintf("column \"%s\" is a GENERATED ... AS IDENTITY column; an "
+												   "identity column needs a MAIN sequence, which inside an "
+												   "active branch is an unmanaged relkind 'S' object (the "
+												   "derived CREATE SEQUENCE / ALTER SEQUENCE subcommands are "
+												   "rejected).  Create the table in MAIN first, or declare a "
+												   "plain integer column (§A7 DDL RESTRICTED 0A000 — "
+												   "schema-drift guard)",
 												   col->colname ? col->colname : "?");
 					return false;
 				}

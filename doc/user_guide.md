@@ -725,6 +725,13 @@ SELECT apply_branch('br_ident');
 SELECT * FROM t_ident ORDER BY id;           -- 1 | main!  /  2 | branch
 ```
 
+The table above must be created in **Main**. A `CREATE TABLE` that declares an
+identity column (or `serial` / `bigserial` / `smallserial`) issued *inside* an
+active branch is rejected at `CREATE TABLE` time with a clear `§A7` `0A000`
+naming the column — the column needs a Main sequence, which a branch does not
+admit (just like an explicit `CREATE SEQUENCE`) — rather than aborting later on
+the derived `CREATE SEQUENCE` subcommand.
+
 ### 5.1 UPSERT Implementation Example
 
 `INSERT ... ON CONFLICT DO NOTHING / DO UPDATE` (for PK or UNIQUE-arbiter conflicts) works normally inside a branch:
@@ -1291,7 +1298,7 @@ Protected DDL actions (all `0A000`):
 
 | Type | Behavior |
 |------|------|
-| CREATE TABLE | **Allowed** for a plain permanent heap (**TEMP tables always allowed**); an FK / `GENERATED … STORED` / `EXCLUDE` / deferred PK / `citext`·non-deterministic PK / `UNLOGGED` / `PARTITION BY`·`OF` / `INHERITS` table is rejected at `CREATE TABLE` time |
+| CREATE TABLE | **Allowed** for a plain permanent heap (**TEMP tables always allowed**); an FK / `GENERATED … STORED` / `serial`·`IDENTITY` column / `EXCLUDE` / deferred PK / `citext`·non-deterministic PK / `UNLOGGED` / `PARTITION BY`·`OF` / `INHERITS` table is rejected at `CREATE TABLE` time |
 | CREATE TABLE AS / SELECT INTO / CREATE MATERIALIZED VIEW | Intercepted — the query runs against the branch overlay, so the new Main relation would swallow branch-private rows |
 | CREATE VIEW / CREATE FOREIGN TABLE / CREATE TRIGGER | Intercepted — leaves an unsupported relkind/category in Main |
 | ALTER TABLE / ADD/DROP COLUMN / ALTER TYPE / SET SCHEMA | All intercepted |

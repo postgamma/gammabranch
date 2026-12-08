@@ -674,6 +674,17 @@ and is mapped onto the G01 category the next `create_branch` would also trip
   parse tree this is a column-level `CONSTR_GENERATED` node). The branch write
   path stores every column value and apply would re-insert the generated column
   directly, so the relation would break `apply_branch`;
+- a **`serial` / `bigserial` / `smallserial`** column (also spelled
+  `serial2` / `serial4` / `serial8`) or a **`GENERATED ... AS IDENTITY`** column
+  (a column-level `CONSTR_IDENTITY` node) — such a column needs a `MAIN`
+  sequence. `transformCreateStmt` only rewrites `serial` *after* this gate has
+  run, emitting a derived `CreateSeqStmt` (+ `AlterSeqStmt`) subcommand; that
+  sequence is a `MAIN` `relkind 'S'` object the branch model does not admit
+  (exactly as an explicit `CREATE SEQUENCE` stays rejected), so without this
+  check the statement would abort as a misleading "cannot CREATE SEQUENCE".
+  The gate sees the pseudo-type name verbatim in `ColumnDef.typeName` (the same
+  single-name test `transformColumnDefinition` uses), and `CONSTR_IDENTITY`
+  verbatim in the column's constraint list;
 - an **`EXCLUDE`** constraint — G01 category 11;
 - a **`PRIMARY KEY ... DEFERRABLE INITIALLY DEFERRED`** — G01 category 10 (a
   table-level PK carries `initdeferred` directly; a column-level one arrives as
