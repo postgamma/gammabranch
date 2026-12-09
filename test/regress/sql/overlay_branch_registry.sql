@@ -34,6 +34,7 @@ DROP TABLE IF EXISTS public.a7_users CASCADE;
 DROP TABLE IF EXISTS public.a7_orders CASCADE;
 DROP TABLE IF EXISTS public.a7_posts CASCADE;
 DROP TABLE IF EXISTS public.a7_created_inside CASCADE;
+DROP TABLE IF EXISTS public.a7_like_ok CASCADE;
 DROP TABLE IF EXISTS public.a9_users CASCADE;
 DROP TABLE IF EXISTS public.a9_orders CASCADE;
 DROP TABLE IF EXISTS public.a9_products CASCADE;
@@ -353,6 +354,13 @@ SELECT public.discard_branch('br_a7_pk');
  * table out from under the running branch.  G01-clean (ordinary heap + PK). */
 CREATE SCHEMA a7_sch;
 CREATE TABLE a7_sch.t (id int PRIMARY KEY, v text);
+/* A7_D61/D62 fixture: session-private TEMP LIKE sources (out of scope, never
+ * seen by the G01 scan): a CHECK-only source and a source carrying a GENERATED
+ * STORED column.  A derived CHECK-only AlterTableStmt (from INCLUDING
+ * CONSTRAINTS/ALL) must be admitted, while a derived AT_AddColumn copying a
+ * GENERATED column must stay rejected (§A7). */
+CREATE TEMP TABLE a7_like_chk_src (a int CONSTRAINT a7_pos CHECK (a > 0));
+CREATE TEMP TABLE a7_like_gen_src (b int, b2 int GENERATED ALWAYS AS (b * 2) STORED);
 SELECT create_branch('br_a7_ddl_inside');
 SELECT use_branch('br_a7_ddl_inside');
 
@@ -608,6 +616,37 @@ SELECT CASE
         THEN 'PASS:A7_D58_CREATE_TABLE_REJECTION_BOUNDARY_NO_LEAK'
         ELSE 'FAIL:A7_D58 — a rejected CREATE TABLE leaked or the allowed one is missing'
        END AS a7_d58;
+
+/* ---- A7_D61/D62: CREATE TABLE ... (LIKE src [INCLUDING CONSTRAINTS | ALL])
+ *      inside an active branch.  transformCreateStmt expands the LIKE into the
+ *      CreateStmt PLUS derived subcommands.  A CHECK-only derived AlterTableStmt
+ *      (the ADD CONSTRAINT the CHECK copy turns into) must be ADMITTED — the
+ *      new relation is an ordinary permanent heap, exactly like an inline
+ *      CHECK — while a derived AT_AddColumn copying a GENERATED STORED column
+ *      must still be rejected (§A7).  Before the fix the blanket ALTER TABLE
+ *      rejection mis-rejected the CHECK copy with a misleading message. */
+CREATE TABLE public.a7_like_ok (LIKE a7_like_chk_src INCLUDING CONSTRAINTS);
+SELECT 'PASS:A7_D61_LIKE_CHECK_COPY_INSIDE_BRANCH_ALLOWED' AS a7_d61
+ WHERE current_branch() = 'br_a7_ddl_inside'
+   AND to_regclass('public.a7_like_ok') IS NOT NULL
+   AND EXISTS (SELECT 1 FROM pg_constraint
+                WHERE conrelid = 'public.a7_like_ok'::regclass AND contype = 'c');
+
+DO $$ BEGIN
+  BEGIN
+    CREATE TABLE public.a7_like_gen (LIKE a7_like_gen_src INCLUDING ALL);
+    RAISE WARNING 'FAIL:A7_D62 — LIKE ... INCLUDING GENERATED copy inside branch did not raise 0A000';
+  EXCEPTION WHEN feature_not_supported THEN
+    IF SQLERRM NOT LIKE '%§A7%' THEN
+      RAISE WARNING 'FAIL:A7_D62 — missing §A7 marker: %', SQLERRM;
+    END IF;
+  WHEN OTHERS THEN
+    RAISE WARNING 'FAIL:A7_D62 — wrong SQLSTATE=%, SQLERRM=%', SQLSTATE, SQLERRM;
+  END;
+END $$;
+SELECT 'PASS:A7_D62_LIKE_GENERATED_COPY_INSIDE_BRANCH_0A000' AS a7_d62
+ WHERE current_branch() = 'br_a7_ddl_inside'
+   AND to_regclass('public.a7_like_gen') IS NULL;
 
 /* ---- A7_D13..D19: deny-list gap — DDL that leaves a NEW persistent MAIN
  *      object (or materialises branch-private overlay rows) must also be
@@ -1284,6 +1323,7 @@ SELECT CASE WHEN NOT EXISTS (
 DROP TABLE public.a7_orders;
 DROP TABLE public.a7_users;
 DROP TABLE public.a7_collusers;
+DROP TABLE public.a7_like_ok;
 DROP COLLATION public.a7_coll;
 DROP TABLE a7_sch.t;
 DROP SCHEMA a7_sch;

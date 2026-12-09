@@ -1293,6 +1293,11 @@ HINT:  Switch back to the MAIN database before running this statement:
 > non-deterministic-collation PK, `UNLOGGED`, `PARTITION BY` / `PARTITION OF`,
 > and `INHERITS`. A user-issued `CREATE INDEX` is likewise rejected (only the
 > PK/UNIQUE index derived internally by an allowed `CREATE TABLE` is admitted).
+> A `LIKE` clause is fine as long as it copies nothing unmanageable: `CREATE
+> TABLE t (LIKE src INCLUDING CONSTRAINTS)` is allowed (the copied CHECKs arrive
+> as an internal `ADD CONSTRAINT` subcommand on the new relation), whereas a
+> `LIKE … INCLUDING GENERATED` that would copy a `GENERATED … STORED` column is
+> rejected at `CREATE TABLE` time.
 
 Protected DDL actions (all `0A000`):
 

@@ -97,6 +97,9 @@ bool		ob_apply_strict_pins = true;
  * operation instead of one row at a time.  Semantics are unchanged; this only
  * removes the per-row planning cost (see doc/internals.md §5). */
 bool		ob_apply_batch = true;
+/* FR7 (shared-memory pin-count table) was CANCELLED.  The GUC name is kept
+ * as a reserved no-op for ABI stability (guarded by the L3 Section Q-0 gate);
+ * the variable is intentionally read by nobody. */
 bool		ob_use_shared_mem_pin_table = false;
 bool		ob_in_snapshot_mode_helper = false;
 
@@ -624,9 +627,12 @@ _PG_init(void)
 							 NULL,
 							 NULL);
 
+	/* FR7 was CANCELLED; this GUC is a reserved no-op retained only for ABI
+	 * stability (configs and the L3 Section Q-0 gate reference the name).  It
+	 * has no effect: pinning decisions always use the SPI-based state checks. */
 	DefineCustomBoolVariable("overlay_branch.use_shared_mem_pin_table",
-							 "Enable optional shared-memory pin-count table to speed up apply_branch pinning decisions (FR7).",
-							 "Requires loading overlay_branch via shared_preload_libraries. When off, falls back to pure SPI-based state checks.",
+							 "Reserved no-op.  FR7 (shared-memory pin-count table) was cancelled; kept only for ABI stability.",
+							 "This setting has no effect.  Pin-count decisions always use the SPI-based state checks.",
 							 &ob_use_shared_mem_pin_table,
 							 false,
 							 PGC_POSTMASTER,
@@ -2002,6 +2008,45 @@ ob_create_table_is_branch_manageable(CreateStmt *stmt, char **reason, char **obj
 	return true;
 }
 
+/* ---------- ob_derived_alter_is_check_only ----------
+ * A `CREATE TABLE ... (LIKE src [INCLUDING CONSTRAINTS | INCLUDING ALL])` is
+ * expanded by transformCreateStmt into the CreateStmt itself PLUS a derived
+ * subcommand AlterTableStmt that adds the copied CHECK constraints
+ * (AT_AddConstraint / CONSTR_CHECK) to the relation just created.  The parent
+ * CreateStmt has already been vetted by ob_create_table_is_branch_manageable()
+ * and the derived ALTER only ever targets that brand-new relation, so it can
+ * never drift a pre-existing managed MAIN table — the blanket T_AlterTableStmt
+ * rejection would otherwise mis-reject a perfectly manageable CREATE TABLE
+ * (LIKE ...) with a misleading "cannot ALTER TABLE" (§A7).
+ *
+ * Only AT_AddConstraint / CONSTR_CHECK is admitted.  A LIKE that copies a
+ * GENERATED column arrives as an AT_AddColumn subcommand (still rejected), and
+ * every other derived subcommand shape stays on the conservative reject path,
+ * so this narrows the gate by exactly the CHECK-copy idiom.
+ * ------------------------------------------------------------ */
+static bool
+ob_derived_alter_is_check_only(AlterTableStmt *stmt)
+{
+	ListCell   *lc;
+
+	if (stmt == NULL || stmt->cmds == NIL)
+		return false;
+
+	foreach(lc, stmt->cmds)
+	{
+		AlterTableCmd *cmd = (AlterTableCmd *) lfirst(lc);
+		Constraint *con;
+
+		if (cmd == NULL || cmd->subtype != AT_AddConstraint || cmd->def == NULL)
+			return false;
+		con = (Constraint *) cmd->def;
+		if (!IsA(con, Constraint) || con->contype != CONSTR_CHECK)
+			return false;
+	}
+
+	return true;
+}
+
 /* ---------- overlay_guard_ddl_ok_for_branch ---------- */
 bool
 overlay_guard_ddl_ok_for_branch(Node *parsetree, bool is_subcommand,
@@ -2021,19 +2066,31 @@ overlay_guard_ddl_ok_for_branch(Node *parsetree, bool is_subcommand,
 		return true;
 
 	/* A derived subcommand (PROCESS_UTILITY_SUBCOMMAND) is an internal part
-	 * of an enclosing utility statement the gate has ALREADY vetted.  When
-	 * `CREATE TABLE ... PRIMARY KEY / UNIQUE` is allowed, transformCreateStmt
-	 * turns each table constraint into an IndexStmt that standard_ProcessUtility
-	 * re-dispatches as a subcommand of that very CREATE TABLE; the index
-	 * belongs to the brand-new relation and can never alter a pre-existing
-	 * managed MAIN table's pg_index/pg_class or plan costs, so it must be
-	 * admitted rather than treated as a user-issued CREATE INDEX.  Only
-	 * IndexStmts are admitted here: every other derived subcommand (a
-	 * CREATE VIEW / FOREIGN TABLE nested in CREATE SCHEMA or IMPORT FOREIGN
-	 * SCHEMA) must still be checked, so this is deliberately NOT a blanket
-	 * subcommand bypass (§1.8). */
-	if (is_subcommand && nodeTag(parsetree) == T_IndexStmt)
-		return true;
+	 * of an enclosing utility statement the gate has ALREADY vetted.  Two
+	 * such shapes are admitted:
+	 *   • IndexStmt — when `CREATE TABLE ... PRIMARY KEY / UNIQUE` is allowed,
+	 *     transformCreateStmt turns each table constraint into an IndexStmt
+	 *     re-dispatched as a subcommand of that very CREATE TABLE; the index
+	 *     belongs to the brand-new relation and can never alter a pre-existing
+	 *     managed MAIN table's pg_index/pg_class or plan costs, so it must be
+	 *     admitted rather than treated as a user-issued CREATE INDEX.
+	 *   • CHECK-only AlterTableStmt — `CREATE TABLE ... (LIKE src [INCLUDING
+	 *     CONSTRAINTS | INCLUDING ALL])` copies each CHECK constraint as an
+	 *     ADD CONSTRAINT subcommand on the new relation; the parent CreateStmt
+	 *     was already vetted, so it too must be admitted (ob_derived_alter_is_
+	 *     check_only).  A LIKE that copies a GENERATED column arrives as an
+	 *     AT_AddColumn, which stays rejected.
+	 * Every other derived subcommand (a CREATE VIEW / FOREIGN TABLE nested in
+	 * CREATE SCHEMA or IMPORT FOREIGN SCHEMA) is still checked, so this is
+	 * deliberately NOT a blanket subcommand bypass (§1.8). */
+	if (is_subcommand)
+	{
+		if (nodeTag(parsetree) == T_IndexStmt)
+			return true;
+		if (nodeTag(parsetree) == T_AlterTableStmt &&
+			ob_derived_alter_is_check_only((AlterTableStmt *) parsetree))
+			return true;
+	}
 
 	switch (nodeTag(parsetree))
 	{

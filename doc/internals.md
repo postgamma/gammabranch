@@ -699,15 +699,30 @@ and is mapped onto the G01 category the next `create_branch` would also trip
   the child's `pg_inherits` link);
 - an **`INHERITS`** table — G01 category 4.
 
-A user-issued **`CREATE INDEX`** also stays rejected. Only the *derived* PK /
-UNIQUE `IndexStmt` that `transformCreateStmt` emits for an admitted `CREATE
-TABLE` is let through: it arrives as a `PROCESS_UTILITY_SUBCOMMAND` and belongs
-to the brand-new relation, so the gate admits `is_subcommand && T_IndexStmt` and
-nothing else (a real index DDL names an existing MAIN relation and must be
-blocked; non-`IndexStmt` subcommands such as a `CREATE VIEW` nested in `CREATE
-SCHEMA` are still checked). The whole check honours `ob_utility_targets_out_of_scope`
-first, so a `CREATE TEMP TABLE` of any shape keeps flowing through the TEMP
-whitelist.
+A user-issued **`CREATE INDEX`** also stays rejected. Two *derived*
+`transformCreateStmt` subcommands of an admitted `CREATE TABLE` are let
+through, and nothing else:
+
+- the **PK / UNIQUE `IndexStmt`** — it arrives as a `PROCESS_UTILITY_SUBCOMMAND`
+  and belongs to the brand-new relation, so the gate admits `is_subcommand &&
+  T_IndexStmt`;
+- a **CHECK-only `AlterTableStmt`** — `CREATE TABLE ... (LIKE src [INCLUDING
+  CONSTRAINTS | INCLUDING ALL])` copies each source CHECK constraint as an
+  `AT_AddConstraint` / `CONSTR_CHECK` subcommand on the just-created relation.
+  The parent `CreateStmt` was already vetted and the derived ALTER only targets
+  that new relation, so it can never drift a pre-existing managed table; the
+  gate admits it via `ob_derived_alter_is_check_only()` (every cmd must be an
+  `AT_AddConstraint` over a `CONSTR_CHECK`). Without this the blanket
+  `T_AlterTableStmt` rejection mis-rejected a perfectly manageable
+  `CREATE TABLE (LIKE ...)` with a misleading "cannot ALTER TABLE". A LIKE that
+  copies a **`GENERATED`** column instead arrives as an `AT_AddColumn`
+  subcommand and stays rejected, and a real `ALTER TABLE` (a user statement,
+  not a subcommand) is never admitted.
+
+Non-`IndexStmt` / non-CHECK-only subcommands such as a `CREATE VIEW` nested in
+`CREATE SCHEMA` are still checked. The whole check honours
+`ob_utility_targets_out_of_scope` first, so a `CREATE TEMP TABLE` of any shape
+keeps flowing through the TEMP whitelist.
 
 A `DROP` of a **code object** must never reach that rel probe either. `DROP
 CAST` / `DROP TRANSFORM` (`OBJECT_CAST` / `OBJECT_TRANSFORM`) pack their target

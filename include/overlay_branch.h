@@ -307,7 +307,7 @@ extern int	ob_invalidation_check_threshold;	/* every N is_active() calls → SPI
 extern int	ob_invalidation_check_interval_ms;	/* every M ms → SPI check */
 extern bool	ob_apply_strict_pins;				/* apply fails if other sessions hold pins */
 extern bool	ob_apply_batch;						/* apply replays deltas per (relid, op) */
-extern bool	ob_use_shared_mem_pin_table;		/* optional: shmem pin tracking */
+extern bool	ob_use_shared_mem_pin_table;		/* reserved ABI no-op (FR7 cancelled) */
 extern bool	ob_in_snapshot_mode_helper;		/* internal: PushActiveSnapshot guard */
 extern int	ob_snapshot_max_hold_minutes;		/* R19 RESTRICTED: snapshot mode max minutes */
 extern bool	ob_snapshot_horizon_pin;			/* SNAPSHOT: pin cluster MVCC horizon via a repl slot */
