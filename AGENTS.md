@@ -131,9 +131,11 @@ with both `diff -r` = 0 lines.
   across `test/regress/sql/`.
 
 ### Locking / concurrency
-- **Lock order**: take the CAS row-lock first; only the CAS winner takes the
-  xact-scoped **Exclusive** advisory lock, *before* opening user relations and
-  *before* the final catalog write. `use_branch` takes **no** advisory lock.
+- **Lock order**: apply/discard take the xact-scoped **Exclusive** branch
+  advisory lock **first** (non-blocking `dontWait`), *then* run the CAS
+  `active→{applying,discarding}` state UPDATE — both before opening any user
+  relation and before the final catalog write. Delta writers take the **Share**
+  form (blocking). `use_branch` takes **no** advisory lock.
 - Never reintroduce a SHARED→EXCLUSIVE advisory upgrade — it is a classic 40P01
   deadlock.
 - **Apply freeze**: STEP ZERO is `UPDATE ... SET state='applying' WHERE

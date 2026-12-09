@@ -1820,13 +1820,18 @@ overlay_branch_use_with_mode_internal(const char *branch_name, const char *mode)
 		 *   S1=SHARED + S2=SHARED then S1=EXCLUSIVE-upgrade + S2=EXCLUSIVE-upgrade
 		 *   = PostgreSQL classic shared→exclusive upgrade DEADLOCK 40P01.
 		 * Fix: (a) use_branch = NO LOCK (just read catalog + install GUC/snapshot).
-		 *          (b) apply_branch/discard_branch = FIRST run FR3 CAS
-		 *              (UPDATE pg_branch SET state={applying,discarding} WHERE state='active'
-		 *               — row-level UPDATE itself is 1-winner atomic CAS;
-		 *               losers SPI_processed = 0 → kick out with ERROR immediately, no waiting).
-		 *          (c) ONLY after CAS winner, take EXCLUSIVE advisory for the
-		 *              duration of MAIN merge + catalog ops (single lock level
-		 *              no upgrade → no deadlock possible).
+		 *          (b) apply_branch/discard_branch = FIRST take the EXCLUSIVE
+		 *              advisory lock (non-blocking dontWait) and THEN run the
+		 *              FR3 CAS (UPDATE pg_branch SET state={applying,discarding}
+		 *              WHERE state='active' — the conditional UPDATE is the
+		 *              1-winner atomic gate; a loser sees SPI_processed = 0 →
+		 *              kick out immediately, no waiting).  Taking the lock
+		 *              before the CAS freezes delta writers for the whole
+		 *              transition, so none can slip a delta row in during the
+		 *              3-pass (doc/internals.md §3.3).
+		 *          (c) the advisory lock is held for the duration of MAIN merge
+		 *              + catalog ops (single lock level, no upgrade → no
+		 *              deadlock possible).
 		 * Deadlock freedom proof: lock graph has shared→exclusive upgrade edges removed;
 		 * every lock transition is nolock→exclusive → wait-for graph is a forest of
 		 * DAGs → cycles impossible (§ B.9.1 I8.1).
