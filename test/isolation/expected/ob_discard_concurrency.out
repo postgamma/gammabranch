@@ -1,0 +1,114 @@
+Parsed test spec with 10 sessions
+
+starting permutation: ctrl_p1_setup s1_p1_apply s2_p1_discard s1_p1_commit v1_p1_state v1_p1_main
+step ctrl_p1_setup: 
+    SELECT overlay_branch.create_branch('bs_disc_p1');
+    SELECT overlay_branch.use_branch('bs_disc_p1', 'live');
+    INSERT INTO public.t8_disc VALUES (101, 'd1'), (102, 'd2');
+    COMMIT;
+    RESET overlay_branch.current;
+
+create_branch
+-------------
+           34
+(1 row)
+
+use_branch
+----------
+          
+(1 row)
+
+ctrl: WARNING:  there is no transaction in progress
+step s1_p1_apply: 
+    BEGIN;
+    SET LOCAL overlay_branch._debug_apply_sleep_sec = 2;
+    SELECT overlay_branch.apply_branch('bs_disc_p1');
+
+apply_branch
+------------
+            
+(1 row)
+
+step s2_p1_discard: SELECT overlay_branch.discard_branch('bs_disc_p1');
+ERROR:  overlay_branch: discard_branch("bs_disc_p1") cannot acquire the branch lock
+step s1_p1_commit: COMMIT;
+step v1_p1_state: SELECT state FROM overlay_branch.pg_branch WHERE branch_name='bs_disc_p1';
+state  
+-------
+applied
+(1 row)
+
+step v1_p1_main: SELECT count(*) AS main_rows FROM public.t8_disc;
+main_rows
+---------
+      102
+(1 row)
+
+
+starting permutation: ctrl_p2_setup w2_begin w2_use w2_ins d2_refused w2_commit d2_ok v2_state
+step ctrl_p2_setup: SELECT overlay_branch.create_branch('bs_disc_p2');
+create_branch
+-------------
+           35
+(1 row)
+
+step w2_begin: BEGIN;
+step w2_use: SELECT overlay_branch.use_branch('bs_disc_p2', 'live');
+use_branch
+----------
+          
+(1 row)
+
+step w2_ins: INSERT INTO public.t8_disc VALUES (103, 'd3');
+step d2_refused: SELECT overlay_branch.discard_branch('bs_disc_p2');
+ERROR:  overlay_branch: discard_branch("bs_disc_p2") cannot acquire the branch lock
+step w2_commit: COMMIT;
+step d2_ok: SELECT overlay_branch.discard_branch('bs_disc_p2');
+discard_branch
+--------------
+              
+(1 row)
+
+step v2_state: SELECT state FROM overlay_branch.pg_branch WHERE branch_name='bs_disc_p2';
+state    
+---------
+discarded
+(1 row)
+
+
+starting permutation: ctrl_p3_setup w3_begin w3_use w3_ins a3_refused w3_commit a3_ok v3_state v3_main
+step ctrl_p3_setup: SELECT overlay_branch.create_branch('bs_disc_p3');
+create_branch
+-------------
+           36
+(1 row)
+
+step w3_begin: BEGIN;
+step w3_use: SELECT overlay_branch.use_branch('bs_disc_p3', 'live');
+use_branch
+----------
+          
+(1 row)
+
+step w3_ins: INSERT INTO public.t8_disc VALUES (104, 'd4');
+step a3_refused: SELECT overlay_branch.apply_branch('bs_disc_p3');
+ERROR:  overlay_branch: apply_branch("bs_disc_p3") cannot acquire the branch lock
+step w3_commit: COMMIT;
+step a3_ok: SELECT overlay_branch.apply_branch('bs_disc_p3');
+apply_branch
+------------
+            
+(1 row)
+
+step v3_state: SELECT state FROM overlay_branch.pg_branch WHERE branch_name='bs_disc_p3';
+state  
+-------
+applied
+(1 row)
+
+step v3_main: SELECT count(*) AS main_rows FROM public.t8_disc;
+main_rows
+---------
+      101
+(1 row)
+

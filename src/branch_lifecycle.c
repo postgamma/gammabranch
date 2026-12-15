@@ -923,7 +923,8 @@ ob_registry_populate_spi_connected(int32 bid)
 					 " total_cols, pk_cols, col_hash, pk_hash)\n"
 					 "SELECT %d, s.relid, s.schema_name, s.table_name, "
 					 "       s.total_cols, s.pk_cols, s.col_hash, s.pk_hash\n"
-					 "FROM (%s) s",
+					 "FROM (%s) s\n"
+					 "ON CONFLICT (branch_id, relid) DO NOTHING",
 					 OBTABLE_REGISTRY, (int) bid, fingerprint);
 
 	ret = SPI_execute(sql.data, false, 0);
@@ -1142,7 +1143,8 @@ ob_registry_check_current_schema(int32 bid, const char *op_name)
 "       s.total_cols, s.pk_cols, s.col_hash, s.pk_hash\n"
 "FROM (%s) s\n"
 "WHERE NOT EXISTS (SELECT 1 FROM %s r\n"
-"                   WHERE r.branch_id = %d AND r.relid = s.relid)",
+"                   WHERE r.branch_id = %d AND r.relid = s.relid)\n"
+"ON CONFLICT (branch_id, relid) DO NOTHING",
 			OBTABLE_REGISTRY, (int) bid, fingerprint,
 			OBTABLE_REGISTRY, (int) bid);
 		ret = SPI_execute(ins.data, false, 0);
@@ -2546,11 +2548,6 @@ overlay_branch_apply_internal(const char *branch_name)
 		SPI_finish();
 	}
 
-	/* §Gx / A7: schema drift guard.  Run BEFORE we take the advisory
-	 * lock (fast fail before any serialization) so drift errors don't
-	 * block other apply/discard operations on unrelated branches. */
-	ob_registry_check_current_schema(bid, "apply_branch");
-
 	/* FR2/FR3: take branch-level EXCLUSIVE advisory lock BEFORE any catalog
 	 * UPDATE / RowExclusiveLock on user tables, so we strictly follow
 	 * Advisory → (catalog locks + user RowExclusiveLock) deadlock order.
@@ -2573,6 +2570,19 @@ overlay_branch_apply_internal(const char *branch_name)
 						   "delta writers have not yet committed."),
 				 errhint("Retry once the conflicting transaction ends.")));
 	}
+
+	/* §Gx / A7: schema drift guard.  Runs UNDER the branch EXCLUSIVE advisory
+	 * lock (not before it).  ob_registry_check_current_schema can INSERT the
+	 * first-use / incremental registry rows, and such an INSERT blocks on a
+	 * concurrent uncommitted registry populate; doing it before the
+	 * non-blocking acquire would let a concurrent delta writer make apply
+	 * STALL here instead of failing fast with 55000 — reintroducing exactly the
+	 * blocking wait the dontWait acquire exists to avoid (doc/internals.md
+	 * §3.3).  With the lock held no delta writer can be mid-flight, so the
+	 * drift baseline reads a stable catalog.  Kept ahead of the state-active
+	 * guard to preserve the historical ordering (drift report precedes the
+	 * generic "not active" refusal). */
+	ob_registry_check_current_schema(bid, "apply_branch");
 
 	if (state == NULL || strcmp(state, BRANCH_STATE_ACTIVE) != 0)
 	{

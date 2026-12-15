@@ -168,7 +168,10 @@ JSON), `op` ∈ `I`/`U`/`D`, `old_version` (conflict token), `tuple_data` (row J
 
 The registry schema fingerprint is written **lazily** at the first
 `use_branch`/`apply_branch`, so `create_branch → CREATE TABLE → use_branch` keeps
-working and the snapshot is taken at entry time.
+working and the snapshot is taken at entry time. The populate INSERT is
+`ON CONFLICT (branch_id, relid) DO NOTHING` so two sessions entering a fresh
+branch at once cannot collide on `pg_branch_registry_pkey`; in `apply_branch` the
+drift-check/populate runs **under** the branch advisory lock (§3.3).
 
 ### 1.5 The PK as row identity
 
@@ -1040,7 +1043,13 @@ COMMIT / ABORT):
 `use_branch` takes **no** advisory lock (it only reads state). apply/discard
 resolve the bid, then acquire the lock before the state check and before the
 first user-table `RowExclusiveLock` or catalog UPDATE. Strict order: advisory →
-user-table `RowExclusiveLock` (inside the 3-pass) → catalog locks.
+user-table `RowExclusiveLock` (inside the 3-pass) → catalog locks. The §A7
+schema-drift check/populate also runs **after** the acquire in `apply_branch`
+(it can INSERT registry rows, so doing it first would let a concurrent delta
+writer stall apply instead of the dontWait fast fail; `discard_branch` only
+*touches* the registry after the acquire too). `use_branch` is lock-free by
+design, so its populate is idempotent instead (`ON CONFLICT ... DO NOTHING`,
+§1.4).
 
 **Isolation requirement.** `use_branch` and every delta write reject
 `IsolationUsesXactSnapshot()` (REPEATABLE READ / SERIALIZABLE) with `0A000`: the
@@ -1666,7 +1675,11 @@ built with set-based DML so `M` stays controllable. Output goes to
   descriptor; a helper maps a real attno to its slot position (§1.6).
 - **Deferred registry fingerprint.** The schema fingerprint is written lazily at
   the first `use_branch`/`apply_branch`, so `create_branch → CREATE TABLE →
-  use_branch` keeps working (§1.4).
+  use_branch` keeps working (§1.4). The populate is `ON CONFLICT (branch_id,
+  relid) DO NOTHING` (idempotent under two sessions entering a fresh branch at
+  once); `apply_branch` runs the drift-check/populate only after it holds the
+  branch exclusive lock, so it never stalls behind a concurrent writer's
+  first-use populate (§3.3).
 - **Self apply/discard returns to Main.** A session that applies/discards its own
   branch cleans up immediately (exit branch, clear GUC, invalidate plan cache),
   with a NOTICE for discard.
