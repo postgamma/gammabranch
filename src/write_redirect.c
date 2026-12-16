@@ -357,6 +357,14 @@ mt_state_result_rel(ModifyTableState *mt, int i)
 typedef struct ObClaimedKey
 {
 	uint32		hash;			/* type-consistent hash (dynahash key) */
+	Oid			idxoid;		/* claim scope: the UNIQUE index (or the
+							 * PRIMARY KEY index) the key was built for.
+							 * Two columns of the same type from DIFFERENT
+							 * indexes have identical typed values but are
+							 * distinct claims, so the scope must take part
+							 * in the key equality -- otherwise a table with
+							 * e.g. u int UNIQUE and w int UNIQUE would let
+							 * a (u)=(w) match raise a spurious 23505. */
 	int			nkeys;			/* number of key columns */
 	TypedKey   *keys;			/* typed column values (in claim cxt) */
 } ObClaimedKey;
@@ -401,6 +409,8 @@ ob_claim_keys_equal(const ObClaimedKey *a, const ObClaimedKey *b)
 {
 	int			i;
 
+	if (a->idxoid != b->idxoid)
+		return false;
 	if (a->nkeys != b->nkeys)
 		return false;
 	for (i = 0; i < a->nkeys; i++)
@@ -552,15 +562,16 @@ ob_typed_claim_build(Relation rel, TupleTableSlot *slot,
 /*
  * ob_claim_add
  *
- *	Record a claim for the given column list of `slot`.  The typed key is
- *	built (and kept) in `cxt`; re-proposing an already-claimed key leaves the
- *	first entry in place and frees the rebuild.  No-op when the key can never
- *	conflict.
+ *	Record a claim for the given column list of `slot` under `idxoid` (the
+ *	unique index -- or the primary-key index -- the column list belongs to).
+ *	The typed key is built (and kept) in `cxt`; re-proposing an already-claimed
+ *	key leaves the first entry in place and frees the rebuild.  No-op when the
+ *	key can never conflict.
  */
 static void
 ob_claim_add(Relation rel, TupleTableSlot *slot,
 			 AttrNumber *attnos, int natts, bool nulls_not_distinct,
-			 HTAB *claimed, MemoryContext cxt)
+			 Oid idxoid, HTAB *claimed, MemoryContext cxt)
 {
 	ObClaimedKey probe;
 	bool		found;
@@ -571,6 +582,8 @@ ob_claim_add(Relation rel, TupleTableSlot *slot,
 	if (probe.keys == NULL)
 		return;
 	probe.nkeys = n;
+	probe.idxoid = idxoid;
+	probe.hash = hash_combine(probe.hash, (uint32) idxoid);
 	(void) hash_search(claimed, &probe, HASH_ENTER, &found);
 	if (found)
 		overlay_typed_pk_free(probe.keys, n);
@@ -579,14 +592,14 @@ ob_claim_add(Relation rel, TupleTableSlot *slot,
 /*
  * ob_claim_lookup
  *
- *	Return true when the given column list of `slot` was already claimed by
- *	an earlier row of the SAME command.  The probe key is transient and
- *	freed before returning.
+ *	Return true when the given column list of `slot` -- for the index `idxoid`
+ *	-- was already claimed by an earlier row of the SAME command.  The probe
+ *	key is transient and freed before returning.
  */
 static bool
 ob_claim_lookup(Relation rel, TupleTableSlot *slot,
 				AttrNumber *attnos, int natts, bool nulls_not_distinct,
-				HTAB *claimed, MemoryContext cxt)
+				Oid idxoid, HTAB *claimed, MemoryContext cxt)
 {
 	ObClaimedKey probe;
 	bool		found;
@@ -597,6 +610,8 @@ ob_claim_lookup(Relation rel, TupleTableSlot *slot,
 	if (probe.keys == NULL)
 		return false;
 	probe.nkeys = n;
+	probe.idxoid = idxoid;
+	probe.hash = hash_combine(probe.hash, (uint32) idxoid);
 	(void) hash_search(claimed, &probe, HASH_FIND, &found);
 	overlay_typed_pk_free(probe.keys, n);
 	return found;
@@ -1091,6 +1106,33 @@ ob_index_is_deferred(Relation idxrel)
 }
 
 /* ----------------------------------------------------------------
+ * ob_shadow_contains
+ *
+ *   True when `ctid` (the textual "(blk,off)" form) is one of the MAIN rows
+ *   an earlier row of THIS command has already rewritten.  Such a row is
+ *   physically still in MAIN (writes land in the delta) but logically gone:
+ *   the delta row shadowing it was written by the current command, so the
+ *   SPI "delta-first shadow" probe -- which reads committed delta rows under
+ *   a snapshot that cannot see the current command's writes -- does not
+ *   filter it and would otherwise count the stale MAIN row as a conflict.
+ * ----------------------------------------------------------------
+ */
+static bool
+ob_shadow_contains(List *shadow_ctids, const char *ctid)
+{
+	ListCell   *lc;
+
+	if (shadow_ctids == NIL || ctid == NULL)
+		return false;
+	foreach(lc, shadow_ctids)
+	{
+		if (strcmp((const char *) lfirst(lc), ctid) == 0)
+			return true;
+	}
+	return false;
+}
+
+/* ----------------------------------------------------------------
  * ob_unique_target_conflict
  *
  *   Probe the branch delta and MAIN for a row conflicting with the
@@ -1109,13 +1151,21 @@ ob_index_is_deferred(Relation idxrel)
  *   MAIN anchor still carries the OLD column values and its pre-existing
  *   delta row still carries the PRE-image, either of which would match an
  *   unchanged UNIQUE value and raise a spurious 23505.
+ *
+ *   `shadow_ctids`, when non-NIL, lists the MAIN rows an EARLIER row of the
+ *   SAME command has already rewritten.  Their delta shadow was written by
+ *   the current command, so the snapshot the SPI probe runs under cannot see
+ *   it (the command counter has not advanced) and the delta-first NOT EXISTS
+ *   above fails to filter them; they must be excluded explicitly or the
+ *   still-present MAIN row is counted as a live conflict.
  * ----------------------------------------------------------------
  */
 static bool
 ob_unique_target_conflict(Relation rel, TupleTableSlot *slot, int32 bid,
 						  Oid relid, AttrNumber *attnos, int natts,
 						  bool nulls_not_distinct,
-						  const char *exclude_ctid, const char *exclude_key)
+						  const char *exclude_ctid, const char *exclude_key,
+						  List *shadow_ctids)
 {
 	StringInfoData wbuf_delta;
 	StringInfoData wbuf_main;
@@ -1216,6 +1266,25 @@ ob_unique_target_conflict(Relation rel, TupleTableSlot *slot, int32 bid,
 			appendStringInfo(&wbuf_main, " AND m.ctid <> %s::tid", qc);
 			pfree(qc);
 		}
+		/* Skip the MAIN rows an earlier row of THIS command already rewrote:
+		 * they are logically gone (their same-command delta shadow is not yet
+		 * visible to the probe), so matching them would be a false conflict. */
+		if (shadow_ctids != NIL)
+		{
+			ListCell   *lc;
+			bool		first = true;
+
+			appendStringInfoString(&wbuf_main, " AND m.ctid NOT IN (");
+			foreach(lc, shadow_ctids)
+			{
+				char	   *qc = quote_literal_cstr((const char *) lfirst(lc));
+
+				appendStringInfo(&wbuf_main, "%s%s::tid", first ? "" : ", ", qc);
+				pfree(qc);
+				first = false;
+			}
+			appendStringInfoString(&wbuf_main, ")");
+		}
 
 		sql = psprintf("SELECT 1 FROM " OBTABLE_DELTA " d WHERE d.branch_id = $1 "
 					   "AND d.relid = $2 AND (d.op = 'I' OR d.op = 'U')%s "
@@ -1279,7 +1348,8 @@ ob_unique_target_conflict(Relation rel, TupleTableSlot *slot, int32 bid,
 static Oid
 ob_other_unique_conflict(Relation rel, TupleTableSlot *slot, int32 bid,
 						 Oid relid, Oid skip_idx,
-						 const char *exclude_ctid, const char *exclude_key)
+						 const char *exclude_ctid, const char *exclude_key,
+						 List *shadow_ctids)
 {
 	List	   *indexoids;
 	ListCell   *lc;
@@ -1340,7 +1410,8 @@ ob_other_unique_conflict(Relation rel, TupleTableSlot *slot, int32 bid,
 			continue;
 
 		if (ob_unique_target_conflict(rel, slot, bid, relid, attnos, n, nnd,
-									  exclude_ctid, exclude_key))
+									  exclude_ctid, exclude_key,
+									  shadow_ctids))
 		{
 			hit = idxoid;
 			break;
@@ -1477,8 +1548,8 @@ ob_unique_claims_apply(Relation rel, TupleTableSlot *slot, HTAB *claimed,
 			continue;
 
 		if (add)
-			ob_claim_add(rel, slot, attnos, n, nnd, claimed, cxt);
-		else if (ob_claim_lookup(rel, slot, attnos, n, nnd, claimed, cxt))
+			ob_claim_add(rel, slot, attnos, n, nnd, idxoid, claimed, cxt);
+		else if (ob_claim_lookup(rel, slot, attnos, n, nnd, idxoid, claimed, cxt))
 		{
 			hit = idxoid;
 			break;
@@ -1509,13 +1580,19 @@ ob_unique_claims_apply(Relation rel, TupleTableSlot *slot, HTAB *claimed,
  *
  *   `claimed` may be NULL (no same-statement tracking), in which case
  *   steps 1 and 3 are skipped; step 2 always runs.
+ *
+ *   `shadow_ctids`, when non-NIL, lists the MAIN rows an earlier row of THIS
+ *   command already rewrote, so step 2 does not count their stale MAIN
+ *   image as a conflict (their same-command delta shadow is invisible to the
+ *   SPI probe).  Pass NULL when there is no same-command write state.
  * ----------------------------------------------------------------
  */
 static void
 ob_enforce_plain_unique(Relation rel, TupleTableSlot *slot, int32 bid,
 						Oid relid, const char *exclude_ctid,
 						const char *exclude_key,
-						HTAB *claimed, MemoryContext claimed_cxt)
+						HTAB *claimed, MemoryContext claimed_cxt,
+						List *shadow_ctids)
 {
 	Oid			hit;
 
@@ -1535,7 +1612,7 @@ ob_enforce_plain_unique(Relation rel, TupleTableSlot *slot, int32 bid,
 	}
 
 	hit = ob_other_unique_conflict(rel, slot, bid, relid, InvalidOid,
-								   exclude_ctid, exclude_key);
+								   exclude_ctid, exclude_key, shadow_ctids);
 	if (OidIsValid(hit))
 	{
 		char	   *idxname = get_rel_name(hit);
@@ -2443,7 +2520,8 @@ overlay_executor_run_intercept(QueryDesc *queryDesc,
 						}
 						ob_enforce_plain_unique(rel, old_clean_slot, bid, relid,
 												excl_ctid, pk,
-												claimed_uq, claimed_cxt);
+												claimed_uq, claimed_cxt,
+												NIL);
 					}
 
 					overlay_delta_insert(bid, relid, pk, op, oldver, tdata);
@@ -2574,6 +2652,7 @@ overlay_executor_run_intercept(QueryDesc *queryDesc,
 				HTAB	   *claimed_uq = NULL;	/* non-PK UNIQUE same-claim set */
 				AttrNumber	pk_attnos[INDEX_MAX_KEYS];	/* real PK columns */
 				int			pk_natts = 0;
+				List	   *shadow_ctids = NIL; /* MAIN ctids this command rewrote */
 
 				{
 					ResultRelInfo *rri0 = rri;
@@ -2779,6 +2858,8 @@ overlay_executor_run_intercept(QueryDesc *queryDesc,
 												  (arb_natts > 0) ? arb_attnos : pk_attnos,
 												  (arb_natts > 0) ? arb_natts : pk_natts,
 												  (arb_natts > 0) ? arb_nulls_not_distinct : true,
+												  (arb_natts > 0) ? arb_idx_oid
+																  : RelationGetPrimaryKeyIndex(rel),
 												  claimed, claimed_cxt);
 
 				/* ================================================================
@@ -3377,6 +3458,16 @@ overlay_executor_run_intercept(QueryDesc *queryDesc,
 						pfree(nulls_main2);
 				}
 
+				/* A MAIN row an EARLIER row of THIS command already rewrote is
+				 * logically gone: its shadowing delta row was written by the
+				 * current command, so the delta-first NOT EXISTS in the probe
+				 * above could not see it and matched the stale MAIN image.
+				 * Drop the hit -- the candidate does not conflict with it.  (A
+				 * value the row STILL holds is caught earlier: the arbiter key
+				 * via `key_claimed`, any non-PK UNIQUE key via claimed_uq.) */
+				if (main_ctid != NULL && ob_shadow_contains(shadow_ctids, main_ctid))
+					main_ctid = NULL;
+
 				/* ================================================================
 				 * === Promo dispatch (4-way) ===
 				 * ================================================================ */
@@ -3404,16 +3495,29 @@ overlay_executor_run_intercept(QueryDesc *queryDesc,
 					}
 					else if (!main_hit && !pure_hit && !key_claimed &&
 							 !(no_target_nothing &&
-							   OidIsValid(ob_other_unique_conflict(rel, slot, bid,
-																   relid,
-																   InvalidOid,
-																   NULL, NULL))))
+							   (OidIsValid(ob_other_unique_conflict(rel, slot, bid,
+																	relid,
+																	InvalidOid,
+																	NULL, NULL,
+																	shadow_ctids)) ||
+								(claimed_uq != NULL &&
+								 OidIsValid(ob_unique_claims_apply(rel, slot,
+																   claimed_uq,
+																   claimed_cxt,
+																   false))))))
 					{
 						/* No conflict → promo=1 INSERT.  A targetless
 						 * DO NOTHING additionally checks EVERY resolvable
 						 * UNIQUE index (native semantics), not just the PK
 						 * the two phases probed; a hit there falls into the
-						 * DO NOTHING skip branch below.
+						 * DO NOTHING skip branch below.  That includes a
+						 * SAME-COMMAND conflict: the `ob_unique_claims_apply`
+						 * lookup matches a key an earlier row of THIS command
+						 * already wrote, which the delta/MAIN SPI probes
+						 * cannot see (the command counter does not advance
+						 * between rows).  Native skips the row on ANY arbiter
+						 * (all UNIQUE indexes) conflict, so it must be
+						 * skipped here too -- never a spurious 23505.
 						 *
 						 * A TARGETED ON CONFLICT reaches this point only when
 						 * the arbiter did NOT match.  Native then proceeds
@@ -3429,7 +3533,8 @@ overlay_executor_run_intercept(QueryDesc *queryDesc,
 							Oid			conflict_idx =
 								ob_other_unique_conflict(rel, slot, bid, relid,
 														 arb_idx_oid,
-														 NULL, NULL);
+														 NULL, NULL,
+														 shadow_ctids);
 
 							if (OidIsValid(conflict_idx))
 							{
@@ -3815,34 +3920,56 @@ overlay_executor_run_intercept(QueryDesc *queryDesc,
 								ob_enforce_plain_unique(rel, post_image, bid,
 														relid, main_ctid,
 														delta_key,
-														claimed_uq, claimed_cxt);
+														claimed_uq, claimed_cxt,
+														shadow_ctids);
 
 							oldmc = MemoryContextSwitchTo(
 								queryDesc->estate->es_query_cxt);
-							if (claimed != NULL)
+							/* Claim the conflict identity the rewritten row
+							 * holds AFTER the SET merge (what a later row of
+							 * this command must be compared against).
+							 *
+							 * PK arbiter (arb_natts == 0): the identity is the
+							 * immutable PRIMARY KEY -- R03 above forbids a SET
+							 * that moves it -- so the proposed (EXCLUDED) PK is
+							 * exactly the row's post-update PK; claim it. */
+							if (claimed != NULL && arb_natts == 0)
 								ob_claim_add(rel, slot,
-											 (arb_natts > 0) ? arb_attnos : pk_attnos,
-											 (arb_natts > 0) ? arb_natts : pk_natts,
-											 (arb_natts > 0) ? arb_nulls_not_distinct : true,
+											 pk_attnos, pk_natts, true,
+											 RelationGetPrimaryKeyIndex(rel),
 											 claimed, claimed_cxt);
-							/* A DO UPDATE can MOVE a non-primary UNIQUE arbiter
-							 * column: the rewritten row then holds the
-							 * post-image value, so a later row of this same
-							 * command proposing that value targets the very
-							 * row this one just rewrote -- native raises 21000
+							/* Non-primary UNIQUE arbiter: a DO UPDATE can MOVE
+							 * the arbiter column, so the conflict identity is
+							 * the POST-IMAGE value -- a later row of this same
+							 * command proposing that value targets the very row
+							 * this one just rewrote, and native raises 21000
 							 * ("cannot affect row a second time").  Claim the
-							 * post-image arbiter key too so the loop catches
-							 * it.  (A PK arbiter cannot be mutated -- the R03
-							 * check above forbids it -- so only a non-PK
-							 * arbiter needs the extra claim.) */
+							 * post-image arbiter key so the loop catches it.
+							 *
+							 * The pre-move (EXCLUDED) value must NOT be claimed:
+							 * once the row is rewritten the old value is no
+							 * longer held by any row, so a later row proposing
+							 * it is a legitimate fresh INSERT for native -- and
+							 * `x IS DISTINCT FROM y` parity demands we insert it
+							 * too, not raise a spurious 21000. */
 							if (claimed != NULL && arb_natts > 0 &&
 								post_image != NULL && !TupIsNull(post_image))
 								ob_claim_add(rel, post_image,
 											 arb_attnos, arb_natts,
 											 arb_nulls_not_distinct,
-											 claimed, claimed_cxt);
+											 arb_idx_oid, claimed, claimed_cxt);
 							overlay_delta_insert(bid, relid, delta_key,
 												 DELTA_OP_UPDATE, old_version, tdata);
+							/* Record the MAIN row this command has now
+							 * rewritten so a LATER row of the same command
+							 * does not re-match its stale MAIN image (the
+							 * shadowing delta row is invisible to the SPI
+							 * probes until the command ends).  Only a MAIN
+							 * hit (promo=2) shadows a MAIN row; promo=3
+							 * rewrites a row already shadowed by a prior
+							 * command's delta. */
+							if (main_ctid != NULL)
+								shadow_ctids = lappend(shadow_ctids, main_ctid);
 							MemoryContextSwitchTo(oldmc);
 
 							if (anchored_key != NULL)
@@ -3909,20 +4036,67 @@ overlay_executor_run_intercept(QueryDesc *queryDesc,
 					 * duplication is caught now (23505) rather than at apply.
 					 * A plain INSERT (oc_action == ONCONFLICT_NONE) reaches
 					 * this point straight from the R21 pre-check. */
+
+					/* Same-statement PRIMARY KEY duplicate.  When the ON
+					 * CONFLICT arbiter is a NON-primary UNIQUE index the two
+					 * conflict phases and the R21 pre-check probe only the
+					 * proposed PK against delta + MAIN, so they cannot see a
+					 * sibling row THIS command already inserted (the command
+					 * counter does not advance between rows).  Native still
+					 * enforces the PK index on every inserted row, so two
+					 * rows of the same command that share the PK must
+					 * hard-error 23505 even though the arbiter never matched
+					 * (e.g. `ON CONFLICT (u) DO NOTHING/UPDATE` where the two
+					 * new rows differ in u but share the PK).  A PK arbiter
+					 * is already tracked under the same claim scope above, so
+					 * this extra probe is limited to the non-PK arbiter case. */
+					if (claimed != NULL && arb_natts > 0 && pk_natts > 0 &&
+						ob_claim_lookup(rel, slot, pk_attnos, pk_natts, true,
+										RelationGetPrimaryKeyIndex(rel),
+										claimed, claimed_cxt))
+					{
+						Oid			pk_idx = RelationGetPrimaryKeyIndex(rel);
+						char	   *pk_idx_name = get_rel_name(pk_idx);
+
+						ereport(ERROR,
+								(errcode(ERRCODE_UNIQUE_VIOLATION),
+								 errmsg("duplicate key value violates unique constraint \"%s\"",
+										pk_idx_name ? pk_idx_name
+													: RelationGetRelationName(rel)),
+								 errdetail("A row proposed earlier in the same command already holds the same key (same-statement duplicate).")));
+					}
+
 					if (claimed_uq != NULL)
 						ob_enforce_plain_unique(rel, slot, bid, relid,
 												NULL, NULL,
-												claimed_uq, claimed_cxt);
+												claimed_uq, claimed_cxt,
+												shadow_ctids);
 					{
 						MemoryContext oldmc;
 						oldmc = MemoryContextSwitchTo(
 							queryDesc->estate->es_query_cxt);
 						if (claimed != NULL)
+						{
 							ob_claim_add(rel, slot,
 										 (arb_natts > 0) ? arb_attnos : pk_attnos,
 										 (arb_natts > 0) ? arb_natts : pk_natts,
 										 (arb_natts > 0) ? arb_nulls_not_distinct : true,
+										 (arb_natts > 0) ? arb_idx_oid
+														 : RelationGetPrimaryKeyIndex(rel),
 										 claimed, claimed_cxt);
+							/* Also claim the real PK identity when the arbiter
+							 * is a NON-primary UNIQUE index, so a LATER row of
+							 * this command sharing the PK is caught by the
+							 * same-statement probe above (native enforces the
+							 * PK in addition to the arbiter).  Distinct scope
+							 * keeps this entry from colliding with the
+							 * arbiter claim. */
+							if (arb_natts > 0 && pk_natts > 0)
+								ob_claim_add(rel, slot,
+											 pk_attnos, pk_natts, true,
+											 RelationGetPrimaryKeyIndex(rel),
+											 claimed, claimed_cxt);
+						}
 						overlay_delta_insert(bid, relid, pk,
 											 DELTA_OP_INSERT, NULL, tdata);
 						MemoryContextSwitchTo(oldmc);

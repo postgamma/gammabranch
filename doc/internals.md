@@ -365,7 +365,41 @@ when written (`promo=1/2/3`), not on a skip; a `DO UPDATE` that moves a non-PK
 UNIQUE arbiter column also claims the **post-image** key. A later candidate whose
 key is claimed reproduces native behavior: plain INSERT → `23505`, `DO UPDATE` →
 `21000` (`cardinality_violation`), `DO NOTHING` → skip (first row wins). A keyless
-table with no resolved arbiter builds no set, as upstream.
+table with no resolved arbiter builds no set, as upstream. Three boundaries
+refine the claim set:
+
+- **A claim is scoped to one index.** The hashed key carries the claim's UNIQUE
+  index OID, so two *different* indexes over the same column type never collide:
+  a value satisfying index `u` must not be mistaken for a claim taken by index
+  `w` (else a table with `u int UNIQUE, w int UNIQUE` raises a spurious
+  cross-index `23505`).
+- **A NON-primary arbiter also claims the real PK** (under a distinct scope),
+  and the `promo=1` INSERT pass probes it first. The two conflict phases plus R21
+  probe only the *proposed* PK, so without this a command whose two NEW rows share
+  the PK — yet differ in the arbiter column — would silently insert both; native
+  enforces the PK index on every inserted row and hard-errors `23505` (under
+  `DO UPDATE` and `DO NOTHING` alike).
+- **A TARGETLESS `DO NOTHING` consults every UNIQUE index, the same-statement set
+  included.** A later row of one command that duplicates a non-PK UNIQUE value an
+  earlier row wrote is therefore **skipped** (native parity), never a spurious
+  `23505`.
+
+**Same-command rewritten-MAIN shadow.** A `DO UPDATE` that rewrites a MAIN row
+(`promo=2`) leaves that row's heap image physically in place, still carrying its
+old arbiter value — only the *delta* records the new image, and that delta is
+invisible to the sibling rows of the *same* command (the command counter has not
+advanced). A later row proposing the **freed** old arbiter value would therefore
+re-match the stale MAIN image and be mis-dispatched (a false `21000`, "cannot
+affect row a second time"). The INSERT loop keeps a per-statement list of the
+MAIN ctids this command has rewritten; the Phase II MAIN arbiter probe discards a
+hit whose ctid is on that list, and the per-index
+`ob_unique_target_conflict` / `ob_other_unique_conflict` probe excludes them with
+a `m.ctid NOT IN (...)`. The freed candidate then proceeds to `promo=1` and
+INSERTs — native parity. This is the same-command counterpart of the
+committed-delta "Delta-first shadow" above: that `NOT EXISTS` covers delta rows
+committed by an *earlier* command, this list covers rows rewritten by the
+*current* one. A row that proposes the **moved-to** value instead still collides
+with the claimed post-image key and raises `21000`.
 
 **Eager NOT NULL / CHECK validation.** The write-redirect short-circuits
 `standard_ExecutorRun()`, so the executor's `ExecConstraints()` never runs and an

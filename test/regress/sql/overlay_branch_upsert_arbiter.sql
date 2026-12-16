@@ -43,6 +43,10 @@
  *   AG.3  neither refused statement wrote a delta row (overlay == MAIN)
  *   AG.4  distinct arbiter keys in one multi-row DO UPDATE still apply
  *   AG.5  MAIN pristine after leaving; apply materializes AG.4
+ *   AG.6  a DO UPDATE MOVES the arbiter column away, then a LATER row of the
+ *         SAME command proposes the FREED old value -> the candidate must
+ *         INSERT (native parity; the mirror of AG.2, which proposes the
+ *         MOVED-TO value and must ERROR 21000)
  *   AH.1  DEFERRABLE INITIALLY DEFERRED: a resolved in-xact swap
  *         (INSERT a new row + DELETE the older one) is NOT rejected
  *         eagerly -- native defers the check to COMMIT
@@ -51,6 +55,16 @@
  *         rejected 23505 by MAIN's real constraint at apply
  *   AH.4  DEFERRABLE INITIALLY IMMEDIATE is still eager -> 23505 at DML
  *   AH.5  NOT DEFERRABLE UNIQUE is still eager -> 23505 at DML
+ *   AH.6  a lowercased extra_float_digits must not break a float8 arbiter match
+ *   AI.1  NON-PK arbiter MISSES + two NEW rows of ONE command share the PK,
+ *         under DO UPDATE                                          -> ERROR 23505
+ *   AI.2  same shape under DO NOTHING                             -> ERROR 23505
+ *   AI.2b neither refused statement wrote a delta row (overlay == MAIN)
+ *   AI.3  TARGETLESS DO NOTHING: two NEW rows of ONE command share a non-PK
+ *         UNIQUE value -> the second row is SKIPPED, not a spurious 23505
+ *   AI.4  a same-statement claim is scoped to ONE UNIQUE index: a value that
+ *         satisfies a different UNIQUE index of the same column type must NOT
+ *         be mistaken for a claim -> no spurious cross-index 23505
  *
  * Dependencies:
  *   none (standalone; creates and drops its own tables/branch).
@@ -76,10 +90,14 @@ DROP TABLE IF EXISTS public.bs_AE_plain;
 DROP TABLE IF EXISTS public.bs_AF_up;
 DROP TABLE IF EXISTS public.bs_AF_dn;
 DROP TABLE IF EXISTS public.bs_AG_up;
+DROP TABLE IF EXISTS public.bs_AG_move;
 DROP TABLE IF EXISTS public.bs_AH_def;
 DROP TABLE IF EXISTS public.bs_AH_confl;
 DROP TABLE IF EXISTS public.bs_AH_ii;
 DROP TABLE IF EXISTS public.bs_AH_nd;
+DROP TABLE IF EXISTS public.bs_AI_pk;
+DROP TABLE IF EXISTS public.bs_AI_dn;
+DROP TABLE IF EXISTS public.bs_AI_x;
 DROP EXTENSION IF EXISTS overlay_branch CASCADE;
 RESET client_min_messages;
 
@@ -449,6 +467,40 @@ FROM public.bs_AG_up;
 RESET client_min_messages;
 DROP TABLE public.bs_AG_up;
 
+-- AG.6 the mirror of AG.2: the first row's DO UPDATE MOVES the arbiter column
+--      away (u 1 -> 101), so the value the SECOND row proposes (u=1) is the
+--      FREED old value.  u=1 no longer belongs to any live row, so the second
+--      row must INSERT -- native parity, no false 21000.  The stale MAIN image
+--      of id=1 (still holding u=1 in the heap this command rewrote) must not be
+--      re-matched by the sibling row's arbiter probe.
+CREATE TABLE public.bs_AG_move (id INT4 PRIMARY KEY, u INT4 UNIQUE, v TEXT);
+INSERT INTO public.bs_AG_move VALUES (1,1,'a');
+SELECT overlay_branch.create_branch('bs_AG_move_br');
+SELECT overlay_branch.use_branch('bs_AG_move_br');
+INSERT INTO public.bs_AG_move VALUES (5,1,'x'),(6,1,'y')
+  ON CONFLICT (u) DO UPDATE SET u = bs_AG_move.u + 100, v = EXCLUDED.v;
+SELECT CASE WHEN string_agg(id||':'||u||':'||v, ',' ORDER BY id) = '1:101:x,6:1:y'
+            THEN 'PASS:AG6_FREED_VALUE_INSERTS'
+            ELSE 'FAIL:'||coalesce(string_agg(id||':'||u||':'||v, ',' ORDER BY id),'empty') END AS ag6
+FROM overlay_branch.overlay_main_plus_delta('public.bs_AG_move') AS t(id int, u int, v text);
+
+-- AG.6 MAIN pristine after leaving; apply materializes the move + the insert
+SELECT overlay_branch.use_branch(NULL);
+RESET overlay_branch.current;
+SET overlay_branch.current = '';
+SELECT CASE WHEN string_agg(id||':'||u||':'||v, ',' ORDER BY id) = '1:1:a'
+            THEN 'PASS:AG6_MAIN_PRISTINE'
+            ELSE 'FAIL:'||coalesce(string_agg(id||':'||u||':'||v, ',' ORDER BY id),'empty') END AS ag6b
+FROM public.bs_AG_move;
+SELECT overlay_branch.apply_branch('bs_AG_move_br');
+SELECT CASE WHEN string_agg(id||':'||u||':'||v, ',' ORDER BY id) = '1:101:x,6:1:y'
+            THEN 'PASS:AG6_APPLIED'
+            ELSE 'FAIL:'||coalesce(string_agg(id||':'||u||':'||v, ',' ORDER BY id),'empty') END AS ag6c
+FROM public.bs_AG_move;
+
+RESET client_min_messages;
+DROP TABLE public.bs_AG_move;
+
 /* =========================================================== Section AH */
 -- AH.* DEFERRABLE non-PK UNIQUE constraints.  Native PostgreSQL does not
 --      check a `UNIQUE ... DEFERRABLE INITIALLY DEFERRED` index until
@@ -569,3 +621,96 @@ DROP TABLE public.bs_AH_def;
 DROP TABLE public.bs_AH_confl;
 DROP TABLE public.bs_AH_ii;
 DROP TABLE public.bs_AH_nd;
+
+/* =========================================================== Section AI */
+-- AI.* SAME-COMMAND claim scope.  The command counter does not advance
+--      between rows of ONE command, so the delta / MAIN SPI probes cannot
+--      see a sibling row this command already wrote; the write path tracks
+--      the keys it has claimed for the statement.  Two boundaries matter:
+--        AI.1/AI.2  a NON-PK arbiter leaves the PRIMARY KEY unprobed, so
+--                   two NEW rows of one command sharing the PK must still
+--                   hard-error 23505 (native enforces the PK index on
+--                   every inserted row) -- under both DO UPDATE and
+--                   DO NOTHING;
+--        AI.3       a TARGETLESS DO NOTHING checks EVERY UNIQUE index, so a
+--                   same-command duplicate on a non-PK UNIQUE must SKIP the
+--                   second row, NOT raise a spurious 23505;
+--        AI.4       a claim is scoped to ONE UNIQUE index -- two DIFFERENT
+--                   indexes over the same column type must not collide.
+SET client_min_messages = warning;
+
+-- AI.1/AI.2 non-PK arbiter MISSES + same-command duplicate PK.
+CREATE TABLE public.bs_AI_pk (id INT4 PRIMARY KEY, u INT4 UNIQUE, v TEXT);
+INSERT INTO public.bs_AI_pk VALUES (1,5,'a'),(2,6,'b');
+SELECT overlay_branch.create_branch('bs_AI_pk_br');
+SELECT overlay_branch.use_branch('bs_AI_pk_br');
+
+-- AI.1 two NEW rows share id=10, the (u) arbiter misses -> 23505 (DO UPDATE)
+DO $$
+BEGIN
+  BEGIN
+    INSERT INTO public.bs_AI_pk VALUES (10,100,'x'),(10,101,'y')
+      ON CONFLICT (u) DO UPDATE SET v = EXCLUDED.v;
+    RAISE EXCEPTION 'FAIL_AI1_NO_ERROR';
+  EXCEPTION WHEN unique_violation THEN NULL;
+  END;
+END $$;
+
+-- AI.2 the same shape under DO NOTHING is still an eager 23505
+DO $$
+BEGIN
+  BEGIN
+    INSERT INTO public.bs_AI_pk VALUES (10,100,'x'),(10,101,'y')
+      ON CONFLICT (u) DO NOTHING;
+    RAISE EXCEPTION 'FAIL_AI2_NO_ERROR';
+  EXCEPTION WHEN unique_violation THEN NULL;
+  END;
+END $$;
+
+-- AI.2b neither refused statement wrote a delta row (overlay == MAIN)
+SELECT CASE WHEN string_agg(id||':'||u||':'||v, ',' ORDER BY id) = '1:5:a,2:6:b'
+            THEN 'PASS:AI2_NO_DELTA'
+            ELSE 'FAIL:'||coalesce(string_agg(id||':'||u||':'||v, ',' ORDER BY id),'empty') END AS ai2b
+FROM overlay_branch.overlay_main_plus_delta('public.bs_AI_pk') AS t(id int, u int, v text);
+
+SELECT overlay_branch.use_branch(NULL);
+SELECT overlay_branch.discard_branch('bs_AI_pk_br');
+RESET client_min_messages;
+DROP TABLE public.bs_AI_pk;
+
+-- AI.3 TARGETLESS DO NOTHING: two NEW rows share u=100 (PKs 3 and 4 differ).
+--      Native checks every UNIQUE index; the first row inserts, the second is
+--      skipped -- never a spurious 23505.
+SET client_min_messages = warning;
+CREATE TABLE public.bs_AI_dn (id INT4 PRIMARY KEY, u INT4 UNIQUE, v TEXT);
+INSERT INTO public.bs_AI_dn VALUES (1,5,'a'),(2,6,'b');
+SELECT overlay_branch.create_branch('bs_AI_dn_br');
+SELECT overlay_branch.use_branch('bs_AI_dn_br');
+INSERT INTO public.bs_AI_dn VALUES (3,100,'x'),(4,100,'y') ON CONFLICT DO NOTHING;
+SELECT CASE WHEN string_agg(id||':'||u||':'||v, ',' ORDER BY id) = '1:5:a,2:6:b,3:100:x'
+            THEN 'PASS:AI3_SAME_UQ_SKIP'
+            ELSE 'FAIL:'||coalesce(string_agg(id||':'||u||':'||v, ',' ORDER BY id),'empty') END AS ai3
+FROM overlay_branch.overlay_main_plus_delta('public.bs_AI_dn') AS t(id int, u int, v text);
+SELECT overlay_branch.use_branch(NULL);
+SELECT overlay_branch.discard_branch('bs_AI_dn_br');
+RESET client_min_messages;
+DROP TABLE public.bs_AI_dn;
+
+-- AI.4 cross-index claim scope: u and w are TWO SEPARATE non-PK UNIQUE
+--      indexes over the same column type.  row2.u equals row1.w, but that is
+--      a claim under a DIFFERENT index, so it must INSERT -- not a spurious
+--      23505 (native has no conflict here).
+SET client_min_messages = warning;
+CREATE TABLE public.bs_AI_x (id INT4 PRIMARY KEY, u INT4 UNIQUE, w INT4 UNIQUE, v TEXT);
+INSERT INTO public.bs_AI_x VALUES (1,5,50,'a');
+SELECT overlay_branch.create_branch('bs_AI_x_br');
+SELECT overlay_branch.use_branch('bs_AI_x_br');
+INSERT INTO public.bs_AI_x VALUES (2,50,70,'b'),(3,70,90,'c');
+SELECT CASE WHEN string_agg(id||':'||u||':'||w||':'||v, ',' ORDER BY id) = '1:5:50:a,2:50:70:b,3:70:90:c'
+            THEN 'PASS:AI4_CROSS_INDEX_OK'
+            ELSE 'FAIL:'||coalesce(string_agg(id||':'||u||':'||w||':'||v, ',' ORDER BY id),'empty') END AS ai4
+FROM overlay_branch.overlay_main_plus_delta('public.bs_AI_x') AS t(id int, u int, w int, v text);
+SELECT overlay_branch.use_branch(NULL);
+SELECT overlay_branch.discard_branch('bs_AI_x_br');
+RESET client_min_messages;
+DROP TABLE public.bs_AI_x;
