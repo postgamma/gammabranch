@@ -168,7 +168,11 @@ with both `diff -r` = 0 lines.
 
 ### Scope & gating
 - Reject at `create_branch` time (0A000/55000), never at execution: partitioned /
-  foreign tables, views, matviews, foreign keys, non-PK UNIQUE.
+  foreign tables, views, matviews, foreign keys.  A **resolvable** non-PK UNIQUE
+  (plain, non-partial) is *supported* — the delta keys on the PK and the write
+  path enforces it eagerly with `23505`; only an **unresolvable** one (expression
+  or partial index) is accepted and surfaces at apply (see `doc/internals.md`
+  §3 — "Resolvable non-PK UNIQUE enforcement").
 - **Write interceptions** — at the very top of the executor intercept before
   any redirect: `COPY FROM` → 0A000, `MERGE` → 0A000, data-modifying CTE on a
   managed table → 0A000.
