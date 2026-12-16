@@ -10,7 +10,7 @@ step ctrl_p1_setup:
 
 create_branch
 -------------
-           37
+           40
 (1 row)
 
 use_branch
@@ -62,7 +62,7 @@ step ctrl_p2_setup:
 
 create_branch
 -------------
-           38
+           41
 (1 row)
 
 use_branch
@@ -108,7 +108,7 @@ starting permutation: ctrl_p3_setup u3a_begin u3a_use u3b_use u3a_commit u3b_cur
 step ctrl_p3_setup: SELECT overlay_branch.create_branch('bs_use_p3');
 create_branch
 -------------
-           39
+           42
 (1 row)
 
 step u3a_begin: BEGIN;

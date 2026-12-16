@@ -1,4 +1,4 @@
-Parsed test spec with 10 sessions
+Parsed test spec with 19 sessions
 
 starting permutation: ctrl_p1_setup s1_p1_apply s2_p1_discard s1_p1_commit v1_p1_state v1_p1_main
 step ctrl_p1_setup: 
@@ -110,5 +110,137 @@ step v3_main: SELECT count(*) AS main_rows FROM public.t8_disc;
 main_rows
 ---------
       101
+(1 row)
+
+
+starting permutation: ctrl_p4_setup dl1_p4_begin dl1_p4_discard dl2_p4_discard dl1_p4_commit v4_p4_state
+step ctrl_p4_setup: 
+    SELECT overlay_branch.create_branch('bs_disc_p4');
+    SELECT overlay_branch.use_branch('bs_disc_p4', 'live');
+    INSERT INTO public.t8_disc VALUES (105, 'd5');
+    COMMIT;
+    RESET overlay_branch.current;
+
+create_branch
+-------------
+           37
+(1 row)
+
+use_branch
+----------
+          
+(1 row)
+
+ctrl: WARNING:  there is no transaction in progress
+step dl1_p4_begin: BEGIN;
+step dl1_p4_discard: SELECT overlay_branch.discard_branch('bs_disc_p4');
+discard_branch
+--------------
+              
+(1 row)
+
+step dl2_p4_discard: SELECT overlay_branch.discard_branch('bs_disc_p4');
+ERROR:  overlay_branch: discard_branch("bs_disc_p4") cannot acquire the branch lock
+step dl1_p4_commit: COMMIT;
+step v4_p4_state: SELECT state FROM overlay_branch.pg_branch WHERE branch_name='bs_disc_p4';
+state    
+---------
+discarded
+(1 row)
+
+
+starting permutation: ctrl_p5_setup ad1_p5_begin ad1_p5_discard ad2_p5_apply ad1_p5_commit v5_p5_state
+step ctrl_p5_setup: 
+    SELECT overlay_branch.create_branch('bs_disc_p5');
+    SELECT overlay_branch.use_branch('bs_disc_p5', 'live');
+    INSERT INTO public.t8_disc VALUES (106, 'd6');
+    COMMIT;
+    RESET overlay_branch.current;
+
+create_branch
+-------------
+           38
+(1 row)
+
+use_branch
+----------
+          
+(1 row)
+
+ctrl: WARNING:  there is no transaction in progress
+step ad1_p5_begin: BEGIN;
+step ad1_p5_discard: SELECT overlay_branch.discard_branch('bs_disc_p5');
+discard_branch
+--------------
+              
+(1 row)
+
+step ad2_p5_apply: SELECT overlay_branch.apply_branch('bs_disc_p5');
+ERROR:  overlay_branch: apply_branch("bs_disc_p5") cannot acquire the branch lock
+step ad1_p5_commit: COMMIT;
+step v5_p5_state: SELECT state FROM overlay_branch.pg_branch WHERE branch_name='bs_disc_p5';
+state    
+---------
+discarded
+(1 row)
+
+
+starting permutation: ctrl_p6_setup wd2_p6_use wd1_p6_begin wd1_p6_discard wd2_p6_ins wd1_p6_commit v6_p6_state v6_p6_main v6_p6_delta
+step ctrl_p6_setup: 
+    SELECT overlay_branch.create_branch('bs_disc_p6');
+    SELECT overlay_branch.use_branch('bs_disc_p6', 'live');
+    INSERT INTO public.t8_disc VALUES (108, 'd8');
+    COMMIT;
+    RESET overlay_branch.current;
+
+create_branch
+-------------
+           39
+(1 row)
+
+use_branch
+----------
+          
+(1 row)
+
+ctrl: WARNING:  there is no transaction in progress
+step wd2_p6_use: SELECT overlay_branch.use_branch('bs_disc_p6', 'live');
+use_branch
+----------
+          
+(1 row)
+
+step wd1_p6_begin: BEGIN;
+step wd1_p6_discard: SELECT overlay_branch.discard_branch('bs_disc_p6');
+discard_branch
+--------------
+              
+(1 row)
+
+step wd2_p6_ins: INSERT INTO public.t8_disc VALUES (107, 'WR_by_wd2_should_freeze'); <waiting ...>
+step wd1_p6_commit: COMMIT;
+step wd2_p6_ins: <... completed>
+ERROR:  overlay_branch: cannot write delta rows to branch "bs_disc_p6" (bid=39 state=discarded). Writes are only allowed while branch is ACTIVE.
+step v6_p6_state: SELECT state FROM overlay_branch.pg_branch WHERE branch_name='bs_disc_p6';
+state    
+---------
+discarded
+(1 row)
+
+step v6_p6_main: SELECT count(*) AS main_rows_107 FROM public.t8_disc WHERE id = 107;
+main_rows_107
+-------------
+            0
+(1 row)
+
+step v6_p6_delta: 
+    SELECT count(*) AS delta_rows
+      FROM overlay_branch.pg_branch_delta d
+      JOIN overlay_branch.pg_branch b USING (branch_id)
+     WHERE b.branch_name = 'bs_disc_p6';
+
+delta_rows
+----------
+         0
 (1 row)
 
