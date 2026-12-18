@@ -12,7 +12,7 @@
  *           then a clean branch still applies;
  *           SECTION AP2 (milestone 3B, set-based batch apply) — D+U+I batch replay;
  *           six conflict classes (D/U anchor missing + token mismatch, orphan-U
- *           conflict, INSERT pk already present, 0A000); orphan-U→INSERT coalescing,
+ *           conflict, INSERT pk already present, 55000); orphan-U→INSERT coalescing,
  *           keyless ctid-anchor batching, and apply_batch off/on differential
  *           equivalence.
  *
@@ -58,7 +58,7 @@ SET client_min_messages = WARNING;
  *
  * Semantics MUST be unchanged.  Positive replay of D+U+I on one relation plus
  * the three conflict branches that locate / probe the MAIN anchor are asserted
- * here; each conflict branch raises 0A000 (overlay_guard_ereport_fail) and MUST
+ * here; each conflict branch raises 55000 (overlay_guard_ereport_conflict) and MUST
  * leave MAIN untouched.
  * (A NULL entry in the key JSON array is unreachable through the public API --
  *  a single-column PRIMARY KEY is NOT NULL by construction -- so the merged
@@ -99,10 +99,10 @@ DELETE FROM public.ap1_t WHERE id = 2;   -- concurrent MAIN delete of the anchor
 DO $$
 BEGIN
   PERFORM overlay_branch.apply_branch('br_ap1_del');
-  RAISE EXCEPTION 'AP1_2_EXPECTED_0A000_NOT_RAISED';
+  RAISE EXCEPTION 'AP1_2_EXPECTED_55000_NOT_RAISED';
 EXCEPTION WHEN OTHERS THEN
-  IF SQLSTATE <> '0A000' THEN
-    RAISE EXCEPTION 'AP1_2_EXPECTED_0A000_GOT_% MSG=%', SQLSTATE, SQLERRM;
+  IF SQLSTATE <> '55000' THEN
+    RAISE EXCEPTION 'AP1_2_EXPECTED_55000_GOT_% MSG=%', SQLSTATE, SQLERRM;
   END IF;
 END $$;
 SELECT CASE WHEN count(*) = 0 THEN 'PASS:AP1_2_DEL_ANCHOR_GONE'
@@ -120,10 +120,10 @@ DELETE FROM public.ap1_t WHERE id = 1;   -- concurrent MAIN delete of the anchor
 DO $$
 BEGIN
   PERFORM overlay_branch.apply_branch('br_ap1_upd');
-  RAISE EXCEPTION 'AP1_3_EXPECTED_0A000_NOT_RAISED';
+  RAISE EXCEPTION 'AP1_3_EXPECTED_55000_NOT_RAISED';
 EXCEPTION WHEN OTHERS THEN
-  IF SQLSTATE <> '0A000' THEN
-    RAISE EXCEPTION 'AP1_3_EXPECTED_0A000_GOT_% MSG=%', SQLSTATE, SQLERRM;
+  IF SQLSTATE <> '55000' THEN
+    RAISE EXCEPTION 'AP1_3_EXPECTED_55000_GOT_% MSG=%', SQLSTATE, SQLERRM;
   END IF;
 END $$;
 SELECT CASE WHEN count(*) = 0 THEN 'PASS:AP1_3_UPD_ANCHOR_GONE'
@@ -141,10 +141,10 @@ INSERT INTO public.ap1_t VALUES (9,'main9');  -- concurrent MAIN insert, same pk
 DO $$
 BEGIN
   PERFORM overlay_branch.apply_branch('br_ap1_ins');
-  RAISE EXCEPTION 'AP1_4_EXPECTED_0A000_NOT_RAISED';
+  RAISE EXCEPTION 'AP1_4_EXPECTED_55000_NOT_RAISED';
 EXCEPTION WHEN OTHERS THEN
-  IF SQLSTATE <> '0A000' THEN
-    RAISE EXCEPTION 'AP1_4_EXPECTED_0A000_GOT_% MSG=%', SQLSTATE, SQLERRM;
+  IF SQLSTATE <> '55000' THEN
+    RAISE EXCEPTION 'AP1_4_EXPECTED_55000_GOT_% MSG=%', SQLSTATE, SQLERRM;
   END IF;
 END $$;
 SELECT CASE WHEN v = 'main9' THEN 'PASS:AP1_4_INS_PK_PRESENT'
@@ -181,7 +181,7 @@ SELECT 'PASS:AP1_APPLY_PATH_SECTION_OK' AS ap1_section_ok;
  *
  * Asserted here:
  *   AP2-1    : D+U+I replay on one relation via the batch path -> state
- *   AP2-2..7 : the six conflict branches of 6.4.6, each raising 0A000 and
+ *   AP2-2..7 : the six conflict branches of 6.4.6, each raising 55000 and
  *              leaving MAIN untouched
  *   AP2-8    : orphan-U (pure-delta UPDATE, no MAIN anchor) -> INSERT pass
  *   AP2-9    : keyless relation batches through the ctid-anchor join
@@ -211,7 +211,7 @@ SELECT CASE WHEN string_agg(id::text||'='||v, ',' ORDER BY id) = '1=m1-upd,2=m2,
        END AS ap2_1
 FROM public.ap2_t;
 
--- -------- AP2-2: DELETE token mismatch (MAIN row rewritten) -> 0A000 --------
+-- -------- AP2-2: DELETE token mismatch (MAIN row rewritten) -> 55000 --------
 SELECT create_branch('br_ap2_dtoken') AS id_br_ap2_dtoken;
 SELECT use_branch('br_ap2_dtoken');
 DELETE FROM public.ap2_t WHERE id = 2;
@@ -221,10 +221,10 @@ UPDATE public.ap2_t SET v = 'm2-race' WHERE id = 2;   -- concurrent MAIN rewrite
 DO $$
 BEGIN
   PERFORM overlay_branch.apply_branch('br_ap2_dtoken');
-  RAISE EXCEPTION 'AP2_2_EXPECTED_0A000_NOT_RAISED';
+  RAISE EXCEPTION 'AP2_2_EXPECTED_55000_NOT_RAISED';
 EXCEPTION WHEN OTHERS THEN
-  IF SQLSTATE <> '0A000' THEN
-    RAISE EXCEPTION 'AP2_2_EXPECTED_0A000_GOT_% MSG=%', SQLSTATE, SQLERRM;
+  IF SQLSTATE <> '55000' THEN
+    RAISE EXCEPTION 'AP2_2_EXPECTED_55000_GOT_% MSG=%', SQLSTATE, SQLERRM;
   END IF;
 END $$;
 SELECT CASE WHEN v = 'm2-race' THEN 'PASS:AP2_2_DEL_TOKEN_MISMATCH'
@@ -232,7 +232,7 @@ SELECT CASE WHEN v = 'm2-race' THEN 'PASS:AP2_2_DEL_TOKEN_MISMATCH'
 FROM public.ap2_t WHERE id = 2;
 SELECT discard_branch('br_ap2_dtoken');
 
--- -------- AP2-3: DELETE anchor gone from MAIN at apply time -> 0A000 --------
+-- -------- AP2-3: DELETE anchor gone from MAIN at apply time -> 55000 --------
 DELETE FROM public.ap2_t;
 INSERT INTO public.ap2_t VALUES (1,'m1'),(2,'m2'),(3,'m3');
 SELECT create_branch('br_ap2_dgone') AS id_br_ap2_dgone;
@@ -244,10 +244,10 @@ DELETE FROM public.ap2_t WHERE id = 2;   -- concurrent MAIN delete of the anchor
 DO $$
 BEGIN
   PERFORM overlay_branch.apply_branch('br_ap2_dgone');
-  RAISE EXCEPTION 'AP2_3_EXPECTED_0A000_NOT_RAISED';
+  RAISE EXCEPTION 'AP2_3_EXPECTED_55000_NOT_RAISED';
 EXCEPTION WHEN OTHERS THEN
-  IF SQLSTATE <> '0A000' THEN
-    RAISE EXCEPTION 'AP2_3_EXPECTED_0A000_GOT_% MSG=%', SQLSTATE, SQLERRM;
+  IF SQLSTATE <> '55000' THEN
+    RAISE EXCEPTION 'AP2_3_EXPECTED_55000_GOT_% MSG=%', SQLSTATE, SQLERRM;
   END IF;
 END $$;
 SELECT CASE WHEN count(*) = 0 THEN 'PASS:AP2_3_DEL_ANCHOR_GONE'
@@ -255,7 +255,7 @@ SELECT CASE WHEN count(*) = 0 THEN 'PASS:AP2_3_DEL_ANCHOR_GONE'
 FROM public.ap2_t WHERE id = 2;
 SELECT discard_branch('br_ap2_dgone');
 
--- -------- AP2-4: UPDATE anchor gone from MAIN at apply time -> 0A000 --------
+-- -------- AP2-4: UPDATE anchor gone from MAIN at apply time -> 55000 --------
 DELETE FROM public.ap2_t;
 INSERT INTO public.ap2_t VALUES (1,'m1'),(2,'m2'),(3,'m3');
 SELECT create_branch('br_ap2_ugone') AS id_br_ap2_ugone;
@@ -267,10 +267,10 @@ DELETE FROM public.ap2_t WHERE id = 2;   -- concurrent MAIN delete of the anchor
 DO $$
 BEGIN
   PERFORM overlay_branch.apply_branch('br_ap2_ugone');
-  RAISE EXCEPTION 'AP2_4_EXPECTED_0A000_NOT_RAISED';
+  RAISE EXCEPTION 'AP2_4_EXPECTED_55000_NOT_RAISED';
 EXCEPTION WHEN OTHERS THEN
-  IF SQLSTATE <> '0A000' THEN
-    RAISE EXCEPTION 'AP2_4_EXPECTED_0A000_GOT_% MSG=%', SQLSTATE, SQLERRM;
+  IF SQLSTATE <> '55000' THEN
+    RAISE EXCEPTION 'AP2_4_EXPECTED_55000_GOT_% MSG=%', SQLSTATE, SQLERRM;
   END IF;
 END $$;
 SELECT CASE WHEN count(*) = 0 THEN 'PASS:AP2_4_UPD_ANCHOR_GONE'
@@ -278,7 +278,7 @@ SELECT CASE WHEN count(*) = 0 THEN 'PASS:AP2_4_UPD_ANCHOR_GONE'
 FROM public.ap2_t WHERE id = 2;
 SELECT discard_branch('br_ap2_ugone');
 
--- -------- AP2-5: UPDATE token mismatch (MAIN row rewritten) -> 0A000 --------
+-- -------- AP2-5: UPDATE token mismatch (MAIN row rewritten) -> 55000 --------
 DELETE FROM public.ap2_t;
 INSERT INTO public.ap2_t VALUES (1,'m1'),(2,'m2'),(3,'m3');
 SELECT create_branch('br_ap2_utoken') AS id_br_ap2_utoken;
@@ -290,10 +290,10 @@ UPDATE public.ap2_t SET v = 'm2-race' WHERE id = 2;   -- concurrent MAIN rewrite
 DO $$
 BEGIN
   PERFORM overlay_branch.apply_branch('br_ap2_utoken');
-  RAISE EXCEPTION 'AP2_5_EXPECTED_0A000_NOT_RAISED';
+  RAISE EXCEPTION 'AP2_5_EXPECTED_55000_NOT_RAISED';
 EXCEPTION WHEN OTHERS THEN
-  IF SQLSTATE <> '0A000' THEN
-    RAISE EXCEPTION 'AP2_5_EXPECTED_0A000_GOT_% MSG=%', SQLSTATE, SQLERRM;
+  IF SQLSTATE <> '55000' THEN
+    RAISE EXCEPTION 'AP2_5_EXPECTED_55000_GOT_% MSG=%', SQLSTATE, SQLERRM;
   END IF;
 END $$;
 SELECT CASE WHEN v = 'm2-race' THEN 'PASS:AP2_5_UPD_TOKEN_MISMATCH'
@@ -301,7 +301,7 @@ SELECT CASE WHEN v = 'm2-race' THEN 'PASS:AP2_5_UPD_TOKEN_MISMATCH'
 FROM public.ap2_t WHERE id = 2;
 SELECT discard_branch('br_ap2_utoken');
 
--- -------- AP2-6: orphan-U (old_version NULL) but MAIN row present -> 0A000 --------
+-- -------- AP2-6: orphan-U (old_version NULL) but MAIN row present -> 55000 --------
 DELETE FROM public.ap2_t;
 INSERT INTO public.ap2_t VALUES (1,'m1'),(2,'m2'),(3,'m3');
 SELECT create_branch('br_ap2_orphan_conf') AS id_br_ap2_orphan_conf;
@@ -314,10 +314,10 @@ INSERT INTO public.ap2_t VALUES (9,'main9');         -- MAIN gains the same pk
 DO $$
 BEGIN
   PERFORM overlay_branch.apply_branch('br_ap2_orphan_conf');
-  RAISE EXCEPTION 'AP2_6_EXPECTED_0A000_NOT_RAISED';
+  RAISE EXCEPTION 'AP2_6_EXPECTED_55000_NOT_RAISED';
 EXCEPTION WHEN OTHERS THEN
-  IF SQLSTATE <> '0A000' THEN
-    RAISE EXCEPTION 'AP2_6_EXPECTED_0A000_GOT_% MSG=%', SQLSTATE, SQLERRM;
+  IF SQLSTATE <> '55000' THEN
+    RAISE EXCEPTION 'AP2_6_EXPECTED_55000_GOT_% MSG=%', SQLSTATE, SQLERRM;
   END IF;
 END $$;
 SELECT CASE WHEN v = 'main9' THEN 'PASS:AP2_6_ORPHAN_U_CONFLICT'
@@ -325,7 +325,7 @@ SELECT CASE WHEN v = 'main9' THEN 'PASS:AP2_6_ORPHAN_U_CONFLICT'
 FROM public.ap2_t WHERE id = 9;
 SELECT discard_branch('br_ap2_orphan_conf');
 
--- -------- AP2-7: INSERT pk already present in MAIN at apply time -> 0A000 --------
+-- -------- AP2-7: INSERT pk already present in MAIN at apply time -> 55000 --------
 DELETE FROM public.ap2_t;
 INSERT INTO public.ap2_t VALUES (1,'m1'),(2,'m2'),(3,'m3');
 SELECT create_branch('br_ap2_ins_conf') AS id_br_ap2_ins_conf;
@@ -337,10 +337,10 @@ INSERT INTO public.ap2_t VALUES (9,'main9');         -- concurrent MAIN insert, 
 DO $$
 BEGIN
   PERFORM overlay_branch.apply_branch('br_ap2_ins_conf');
-  RAISE EXCEPTION 'AP2_7_EXPECTED_0A000_NOT_RAISED';
+  RAISE EXCEPTION 'AP2_7_EXPECTED_55000_NOT_RAISED';
 EXCEPTION WHEN OTHERS THEN
-  IF SQLSTATE <> '0A000' THEN
-    RAISE EXCEPTION 'AP2_7_EXPECTED_0A000_GOT_% MSG=%', SQLSTATE, SQLERRM;
+  IF SQLSTATE <> '55000' THEN
+    RAISE EXCEPTION 'AP2_7_EXPECTED_55000_GOT_% MSG=%', SQLSTATE, SQLERRM;
   END IF;
 END $$;
 SELECT CASE WHEN v = 'main9' THEN 'PASS:AP2_7_INS_PK_PRESENT'

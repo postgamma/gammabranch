@@ -511,13 +511,33 @@ SELECT use_branch(NULL);
 (1 row)
 
 UPDATE public.ob_rebirth SET v = 'raced' WHERE id = 2;
+-- I.2 the conflict surfaces as SQLSTATE 55000 (object_not_in_prerequisite_state),
+--     matching the branch-lock / CAS conflicts, not the 0A000 guard code.
 DO $$
 BEGIN
   PERFORM overlay_branch.apply_branch('ob_rebirth_b2');
   RAISE NOTICE 'FAIL:REBIRTH_CONFLICT_EXPECTED';
 EXCEPTION WHEN OTHERS THEN
-  RAISE NOTICE 'PASS:REBIRTH_CONFLICT_DETECTED';
+  IF SQLSTATE = '55000' THEN
+    RAISE NOTICE 'PASS:REBIRTH_CONFLICT_DETECTED_55000';
+  ELSE
+    RAISE NOTICE 'FAIL:REBIRTH_CONFLICT_SQLSTATE=%', SQLSTATE;
+  END IF;
 END $$;
+-- I.2b the per-row replay path (apply_batch=off) raises the same 55000.
+SET overlay_branch.apply_batch = off;
+DO $$
+BEGIN
+  PERFORM overlay_branch.apply_branch('ob_rebirth_b2');
+  RAISE NOTICE 'FAIL:REBIRTH_CONFLICT_ROW_EXPECTED';
+EXCEPTION WHEN OTHERS THEN
+  IF SQLSTATE = '55000' THEN
+    RAISE NOTICE 'PASS:REBIRTH_CONFLICT_ROW_55000';
+  ELSE
+    RAISE NOTICE 'FAIL:REBIRTH_CONFLICT_ROW_SQLSTATE=%', SQLSTATE;
+  END IF;
+END $$;
+RESET overlay_branch.apply_batch;
 -- I.2a MAIN keeps the concurrent value (the failed apply rolled back whole).
 SELECT CASE WHEN (SELECT v FROM public.ob_rebirth WHERE id = 2) = 'raced'
             THEN 'PASS:REBIRTH_CONFLICT_MAIN_INTACT'

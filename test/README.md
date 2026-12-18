@@ -77,10 +77,10 @@ Each file is standalone-idempotent: it starts with
 | `pure_delta_delete` | Pure-delta DELETE MAIN-miss permutations |
 | `keyless_basic` | Keyless GUC warning, overlay consistency, independent branches |
 | `keyless_pure_delta_repeat` | Keyless synthetic-key stability across repeated UPDATEs |
-| `keyless_apply_conflict` | Keyless cross-session apply conflict → `0A000`, branch stays active |
+| `keyless_apply_conflict` | Keyless cross-session apply conflict → `55000`, branch stays active |
 | `keyless_version_chain` | Keyless read-side version-chain resolution: the overlay still shows the branch edit after a concurrent MAIN rewrite moves the anchor's ctid |
-| `keyless_upsert` | Keyless cross-session UPSERT arbitration: MAIN-hit re-anchoring, delta-hit key reuse, no-hit synthetic insert; a stale anchor → `0A000` |
-| `keyless_delete_invalidation` | Keyless anchor invalidated by a concurrent DELETE: the delta is dropped on the read side, apply → `0A000`, branch stays active |
+| `keyless_upsert` | Keyless cross-session UPSERT arbitration: MAIN-hit re-anchoring, delta-hit key reuse, no-hit synthetic insert; a stale anchor → `55000` |
+| `keyless_delete_invalidation` | Keyless anchor invalidated by a concurrent DELETE: the delta is dropped on the read side, apply → `55000`, branch stays active |
 | `ob_snapshot_vacuum` | SNAPSHOT freeze survives a concurrent MAIN rewrite + `VACUUM` (replication-slot horizon pin) |
 
 ## L2 — `pgbench` (`test/bench/`)

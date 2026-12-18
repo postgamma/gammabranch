@@ -3681,7 +3681,7 @@ apply_check_base_image_match(ObApplyRelInfo *ri, DeltaTuple *dt,
 			"conflict pk=%s: MAIN row vanished during base_image compare (concurrent DELETE outside branch)",
 			dt->key ? dt->key : "(null)");
 
-		overlay_guard_ereport_fail("apply_branch (conflict R15/R18)",
+		overlay_guard_ereport_conflict("apply_branch (conflict R15/R18)",
 								   RelationGetRelationName(ri->rel),
 								   branch_name,
 								   reason);
@@ -3697,7 +3697,7 @@ apply_check_base_image_match(ObApplyRelInfo *ri, DeltaTuple *dt,
 			"re-applying the branch edits.",
 			dt->key ? dt->key : "(null)");
 
-		overlay_guard_ereport_fail("apply_branch (conflict R15/R18)",
+		overlay_guard_ereport_conflict("apply_branch (conflict R15/R18)",
 								   RelationGetRelationName(ri->rel),
 								   branch_name,
 								   reason);
@@ -3746,7 +3746,7 @@ apply_relation_delete_pass(ObApplyRelInfo *ri, DeltaTuple *dt,
 									 dt->key, dt->old_version ? dt->old_version : "(null)");
 
 		pfree(where_clause);
-		overlay_guard_ereport_fail("apply_branch (conflict)",
+		overlay_guard_ereport_conflict("apply_branch (conflict)",
 								   RelationGetRelationName(ri->rel),
 								   branch_name,
 								   reason);
@@ -3761,7 +3761,7 @@ apply_relation_delete_pass(ObApplyRelInfo *ri, DeltaTuple *dt,
 
 		if (main_ver) pfree(main_ver);
 		pfree(where_clause);
-		overlay_guard_ereport_fail("apply_branch (conflict)",
+		overlay_guard_ereport_conflict("apply_branch (conflict)",
 								   RelationGetRelationName(ri->rel),
 								   branch_name,
 								   reason);
@@ -3834,7 +3834,7 @@ apply_relation_update_pass(ObApplyRelInfo *ri, DeltaTuple *dt,
 						  "(concurrent UPDATE/DELETE or table rewrite)",
 						  dt->key);
 		if (where_clause) pfree(where_clause);
-		overlay_guard_ereport_fail("apply_branch (conflict)",
+		overlay_guard_ereport_conflict("apply_branch (conflict)",
 								   RelationGetRelationName(ri->rel),
 								   branch_name,
 								   reason);
@@ -3854,7 +3854,7 @@ apply_relation_update_pass(ObApplyRelInfo *ri, DeltaTuple *dt,
 
 		if (main_ver) pfree(main_ver);
 		pfree(where_clause);
-		overlay_guard_ereport_fail("apply_branch (conflict)",
+		overlay_guard_ereport_conflict("apply_branch (conflict)",
 								   RelationGetRelationName(ri->rel),
 								   branch_name,
 								   reason);
@@ -3943,7 +3943,7 @@ apply_relation_insert_pass(ObApplyRelInfo *ri, DeltaTuple *dt,
 			char	   *reason = psprintf("INSERT pk=%s MAIN row already present (MAIN pk already contains this PK)",
 									   dt->key);
 
-			overlay_guard_ereport_fail("apply_branch (conflict)",
+			overlay_guard_ereport_conflict("apply_branch (conflict)",
 									   RelationGetRelationName(ri->rel),
 									   branch_name,
 									   reason);
@@ -4221,10 +4221,10 @@ ob_batch_report_conflict(ObApplyRelInfo *ri, char op, ObBatchConflict *c,
 	if (c->main_ver)
 		pfree(c->main_ver);
 
-	overlay_guard_ereport_fail("apply_branch (conflict)",
-							   RelationGetRelationName(ri->rel),
-							   branch_name,
-							   reason);
+	overlay_guard_ereport_conflict("apply_branch (conflict)",
+								   RelationGetRelationName(ri->rel),
+								   branch_name,
+								   reason);
 }
 
 /* ob_batch_check_count - the validation SELECT ran right before the batch

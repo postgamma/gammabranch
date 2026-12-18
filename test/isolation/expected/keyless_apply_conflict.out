@@ -35,14 +35,14 @@ use_branch
           
 (1 row)
 
-s1: WARNING:  PASS:kl_race_apply_conflict_0A000
+s1: WARNING:  PASS:kl_race_apply_conflict_55000
 step s1_apply: 
     DO $$
     BEGIN
         PERFORM overlay_branch.apply_branch('bs_kl_race_1');
         RAISE WARNING 'FAIL:kl_race_apply_not_blocked';
     EXCEPTION
-        WHEN SQLSTATE '0A000' THEN RAISE WARNING 'PASS:kl_race_apply_conflict_0A000';
+        WHEN SQLSTATE '55000' THEN RAISE WARNING 'PASS:kl_race_apply_conflict_55000';
         WHEN OTHERS           THEN RAISE WARNING 'FAIL:kl_race_apply_other_sqlstate=%', SQLSTATE;
     END $$;
 

@@ -618,7 +618,7 @@ _PG_init(void)
 	 * to fall back if a batch bug is suspected. */
 	DefineCustomBoolVariable("overlay_branch.apply_batch",
 							 "Replay apply_branch() deltas with set-based batch SQL (one statement per relation and operation).",
-							 "On (default): one validation SELECT plus one batch DML per (relation, operation).  Off: legacy per-row replay.  Relations without a PRIMARY KEY, or whose delta rows carry a base image, always use the per-row replay.",
+							 "On (default): one validation SELECT plus one batch DML per (relation, operation).  Off: legacy per-row replay.  A relation whose delta rows carry a base image (HOT base-image guard) always falls back to the per-row replay; keyless relations still batch through the ctid anchor.",
 							 &ob_apply_batch,
 							 true,
 							 PGC_SUSET,
@@ -1130,9 +1130,10 @@ static const char *ob_guard_hint_tmpl =
 	"  or\n"
 	"    RESET overlay_branch.current;";
 
-void
-overlay_guard_ereport_fail(const char *operation, const char *relname,
-						   const char *branch_name, const char *reason)
+static void
+overlay_guard_ereport_impl(const char *operation, const char *relname,
+						   const char *branch_name, const char *reason,
+						   int sqlerrcode)
 {
 	const char *cur = overlay_branch_get_current_name();
 	bool		in_branch_mode = (cur != NULL && *cur != '\0');
@@ -1149,7 +1150,7 @@ overlay_guard_ereport_fail(const char *operation, const char *relname,
 	snprintf(hintbuf, sizeof(hintbuf), ob_guard_hint_tmpl,
 			 in_branch_mode ? cur : "");
 	ereport(ERROR,
-			(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+			(errcode(sqlerrcode),
 			 errmsg("overlay_branch: cannot %s%s inside active branch \"%s\": %s",
 					operation,
 					relname ? psprintf(" relation \"%s\"", relname) : "",
@@ -1159,6 +1160,27 @@ overlay_guard_ereport_fail(const char *operation, const char *relname,
 			 /* The "switch back to MAIN" hint only makes sense when the
 			  * failing statement actually ran INSIDE branch mode. */
 			 in_branch_mode ? errhint("%s", hintbuf) : 0));
+}
+
+void
+overlay_guard_ereport_fail(const char *operation, const char *relname,
+						   const char *branch_name, const char *reason)
+{
+	overlay_guard_ereport_impl(operation, relname, branch_name, reason,
+							   ERRCODE_FEATURE_NOT_SUPPORTED);
+}
+
+/* Optimistic apply-conflict variant.  A MAIN row that vanished, diverged or
+ * was unexpectedly inserted between branch capture and apply is a
+ * prerequisite-state violation, not a "feature not supported" refusal, so
+ * raise 55000 (object_not_in_prerequisite_state) to match the branch
+ * lock / CAS conflict errors and the documented apply contract. */
+void
+overlay_guard_ereport_conflict(const char *operation, const char *relname,
+							   const char *branch_name, const char *reason)
+{
+	overlay_guard_ereport_impl(operation, relname, branch_name, reason,
+							   ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE);
 }
 
 bool

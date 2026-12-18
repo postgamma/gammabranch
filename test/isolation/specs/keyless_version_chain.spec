@@ -9,7 +9,7 @@
 #     the version chain to the row's current ctid, so the branch edit still
 #     shows over the moved row instead of being silently dropped
 #   * read-only guarantee: apply still locates no MAIN row at the stale anchor
-#     and raises 0A000 (conflict), preserving the independently-committed write
+#     and raises 55000 (conflict), preserving the independently-committed write
 
 setup
 {
@@ -47,7 +47,7 @@ step "s1_apply"   {
         PERFORM overlay_branch.apply_branch('bs_kl_move_1');
         RAISE WARNING 'FAIL:kl_move_apply_not_blocked';
     EXCEPTION
-        WHEN SQLSTATE '0A000' THEN RAISE WARNING 'PASS:kl_move_apply_conflict_0A000';
+        WHEN SQLSTATE '55000' THEN RAISE WARNING 'PASS:kl_move_apply_conflict_55000';
         WHEN OTHERS           THEN RAISE WARNING 'FAIL:kl_move_apply_other_sqlstate=%', SQLSTATE;
     END $$;
 }

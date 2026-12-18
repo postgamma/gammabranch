@@ -606,6 +606,11 @@ extern void overlay_guard_ensure_branch_or_main_active(void); /* prerequisite */
  * running INSIDE branch mode pass NULL and the active branch is used. */
 extern void overlay_guard_ereport_fail(const char *operation, const char *relname,
 									   const char *branch_name, const char *reason);
+/* Optimistic apply-conflict variant of the above: same message/detail/hint,
+ * but raised as SQLSTATE 55000 (object_not_in_prerequisite_state) rather than
+ * 0A000, so a conflict reads identically to the branch lock / CAS errors. */
+extern void overlay_guard_ereport_conflict(const char *operation, const char *relname,
+										   const char *branch_name, const char *reason);
 
 /* Step7 ProcessUtility guard: T_TruncateStmt / T_DropStmt / T_AlterTable /
  * T_CreateStmt / T_IndexStmt / T_VacuumStmt / T_ClusterStmt / T_RenameStmt etc.

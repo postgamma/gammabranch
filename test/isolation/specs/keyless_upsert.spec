@@ -8,7 +8,7 @@
 #   * read side: the stale anchor is chased down the version chain, so the
 #     branch still shows its UPSERTed image over the moved row; the arbiter
 #     hold is not duplicated (one overlay row per key)
-#   * apply side: the stale anchor no longer locates a MAIN row -> 0A000, the
+#   * apply side: the stale anchor no longer locates a MAIN row -> 55000, the
 #     branch stays active and the independently-committed MAIN write survives
 #   * a contrast branch covers the other two promotions: a delta-only hit
 #     (UPSERT of a branch-born row keeps its synthetic key) and a no-hit
@@ -52,7 +52,7 @@ step "s1_apply"   {
         PERFORM overlay_branch.apply_branch('bs_kl_ups_1');
         RAISE WARNING 'FAIL:kl_ups_apply_not_blocked';
     EXCEPTION
-        WHEN SQLSTATE '0A000' THEN RAISE WARNING 'PASS:kl_ups_apply_conflict_0A000';
+        WHEN SQLSTATE '55000' THEN RAISE WARNING 'PASS:kl_ups_apply_conflict_55000';
         WHEN OTHERS           THEN RAISE WARNING 'FAIL:kl_ups_apply_other_sqlstate=%', SQLSTATE;
     END $$;
 }

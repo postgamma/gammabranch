@@ -679,13 +679,18 @@ UPDATE products SET price = 42 WHERE id = 1;
 UPDATE 1
 
 SELECT apply_branch('alice');
-ERROR:  overlay_branch: apply conflict on relation products(primary key=["1"])
-DETAIL:  branch's base old_version = '...'
-         main's current old_version = '...'
-         branch intends to write: (1,'Apple',999)
-HINT:  Row was modified in Main after branch wrote it.
-       Re-read current state and retry in a fresh branch.
+ERROR:  overlay_branch: cannot apply_branch (conflict) relation "products" inside active branch "alice":
+        conflict pk=["1"]: old_version expected=0:1-x1000 but MAIN latest=0:2-x1010
+DETAIL:  Target relation: products.
 ```
+
+The row-level conflict is raised as **SQLSTATE 55000** (`object_not_in_prerequisite_state`),
+the same class as the branch-lock / CAS conflicts — so a caller can catch every
+"retryable / needs manual resolution" apply failure with one SQLSTATE.  (A
+conflict that cannot be merged is *not* a `0A000 feature_not_supported`; the
+`_base` / `old_version` token simply no longer matches the row now in Main.)
+The `ctid:xmin` values above are illustrative; re-read the current Main state and
+retry in a fresh branch.
 
 ---
 

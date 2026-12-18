@@ -7,7 +7,7 @@
 #   * read side: a deleted row has no t_ctid successor to chase, so the
 #     anchored delta is silently dropped — the branch shows MAIN minus the
 #     deleted row, and never revives the gone row (no misread)
-#   * apply side: the anchor locates no MAIN row -> 0A000, the branch stays
+#   * apply side: the anchor locates no MAIN row -> 55000, the branch stays
 #     active and the independently-committed DELETE survives
 
 setup
@@ -46,7 +46,7 @@ step "s1_apply"   {
         PERFORM overlay_branch.apply_branch('bs_kl_del_1');
         RAISE WARNING 'FAIL:kl_del_apply_not_blocked';
     EXCEPTION
-        WHEN SQLSTATE '0A000' THEN RAISE WARNING 'PASS:kl_del_apply_conflict_0A000';
+        WHEN SQLSTATE '55000' THEN RAISE WARNING 'PASS:kl_del_apply_conflict_55000';
         WHEN OTHERS           THEN RAISE WARNING 'FAIL:kl_del_apply_other_sqlstate=%', SQLSTATE;
     END $$;
 }

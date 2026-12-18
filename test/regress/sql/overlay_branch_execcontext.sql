@@ -28,7 +28,7 @@
 --         "<blk>:<off>-x<xmin>" string produced by the shared
 --         overlay_base_ver_* codec; the branch's own repeat writes do NOT
 --         re-base it while MAIN is frozen; and a MAIN change landing after
---         the branch's LAST write still makes apply refuse (0A000) with MAIN
+--         the branch's LAST write still makes apply refuse (55000) with MAIN
 --         preserved and the branch ACTIVE again.
 --   EC.7  Cached-plan branch identity contract: a BranchScan plan is stamped
 --         with its plan-time branch id (custom_private[6]); BeginCustomScan
@@ -186,7 +186,7 @@ SELECT CASE WHEN count(*) = 5 THEN 'EC_DELTA_ROWCOUNT_PASS'
 --      NOT re-base the token -- apply's CAS must keep comparing against the
 --      same MAIN version.
 --  (c) GUARD: a MAIN change landing AFTER the branch's last write makes the
---      token stale, so apply must refuse with 0A000, leave MAIN untouched
+--      token stale, so apply must refuse with 55000, leave MAIN untouched
 --      and return the branch to ACTIVE (SQLSTATE asserted in a DO block so a
 --      silent success is reported instead of passing unnoticed).
 --
@@ -254,7 +254,7 @@ BEGIN
   EXCEPTION WHEN OTHERS THEN
     _st := SQLSTATE;
   END;
-  IF _st <> '0A000' THEN
+  IF _st <> '55000' THEN
     RAISE EXCEPTION 'EC_BASE_VER_APPLY_GUARD_FAIL: sqlstate=%', _st;
   END IF;
 END $$;

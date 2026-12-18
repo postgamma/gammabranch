@@ -5,7 +5,7 @@
 #   * s2 (a different session, not in any branch) concurrently rewrites that
 #     same MAIN row; the write creates a NEW tuple version at a different ctid
 #   * s1 re-enters the branch and applies -> the anchor no longer locates a
-#     MAIN row, so apply raises 0A000 (conflict) and the branch stays 'active'
+#     MAIN row, so apply raises 55000 (conflict) and the branch stays 'active'
 #   * the MAIN write committed independently by s2 is preserved
 #   * a second, non-conflicting branch then applies cleanly (positive contrast)
 
@@ -44,7 +44,7 @@ step "s1_apply"   {
         PERFORM overlay_branch.apply_branch('bs_kl_race_1');
         RAISE WARNING 'FAIL:kl_race_apply_not_blocked';
     EXCEPTION
-        WHEN SQLSTATE '0A000' THEN RAISE WARNING 'PASS:kl_race_apply_conflict_0A000';
+        WHEN SQLSTATE '55000' THEN RAISE WARNING 'PASS:kl_race_apply_conflict_55000';
         WHEN OTHERS           THEN RAISE WARNING 'FAIL:kl_race_apply_other_sqlstate=%', SQLSTATE;
     END $$;
 }
